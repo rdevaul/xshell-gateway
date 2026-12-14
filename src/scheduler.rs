@@ -133,6 +133,7 @@ mod tests {
                 api_key_env: None,
                 max_history_bytes: None,
                 context_tokens: None,
+                anthropic: Default::default(),
                 reserve_output_tokens: None,
             },
             telegram: None,

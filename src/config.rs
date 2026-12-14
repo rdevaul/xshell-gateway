@@ -4,6 +4,7 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use xshell_core::AnthropicSettings;
 use xshell_session::ModelBinding;
 
 /// Everything the gateway reads from its configuration file.
@@ -108,9 +109,30 @@ pub struct Model {
     pub context_tokens: Option<usize>,
     #[serde(default)]
     pub reserve_output_tokens: Option<usize>,
+    /// Settings for `provider = "anthropic"` only, as the `[model.anthropic]`
+    /// table: effort, thinking, prompt caching and server-side compaction.
+    /// The field names are those of an xshell model profile.
+    #[serde(default)]
+    pub anthropic: AnthropicSettings,
 }
 
 impl Model {
+    /// Refuse Anthropic settings the provider would reject, here rather than
+    /// on every turn, and Anthropic settings on another provider.
+    pub fn validate(&self) -> Result<()> {
+        if self.provider == "anthropic" {
+            xshell_adapters::AnthropicOptions::from_settings(&self.anthropic)
+                .map_err(anyhow::Error::msg)
+                .context("invalid [model.anthropic]")?;
+        } else if !self.anthropic.is_default() {
+            bail!(
+                "[model.anthropic] applies only to provider = \"anthropic\", not {:?}",
+                self.provider
+            );
+        }
+        Ok(())
+    }
+
     pub fn binding(&self) -> ModelBinding {
         ModelBinding {
             profile_name: self.profile_name.clone(),
@@ -123,6 +145,10 @@ impl Model {
             reserve_output_tokens: self.reserve_output_tokens,
             // Images from chat are not handled yet.
             vision: false,
+            anthropic: self.anthropic.clone(),
+            // A credential command is named by the daemon's own profile,
+            // never by the gateway.
+            api_key_command: false,
         }
     }
 }
@@ -167,6 +193,7 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.model.validate()?;
         for (name, path) in [
             ("workspace", &self.workspace),
             ("state_directory", &self.state_directory),
@@ -537,5 +564,39 @@ provider = \"p\"\nmodel = \"m\"\nbase_url = \"u\"\n[[users]]\nname = \"rich\"\n{
             .unwrap_err();
         assert!(error.to_string().contains("absolute"));
         assert!(toml::from_str::<Config>(&format!("{relative}tokn = 1\n")).is_err());
+    }
+
+    #[test]
+    fn anthropic_settings_reach_the_binding_and_are_checked() {
+        let model = |provider: &str, anthropic: &str| -> Result<Config> {
+            let config: Config = toml::from_str(&format!(
+                "workspace = \"/w\"\nstate_directory = \"/s\"\n\
+[model]\nprovider = \"{provider}\"\nmodel = \"m\"\nbase_url = \"https://u\"\n\
+[model.anthropic]\n{anthropic}"
+            ))?;
+            config.validate()?;
+            Ok(config)
+        };
+        let config = model(
+            "anthropic",
+            "effort = \"medium\"\ncontext_management = \"compact\"\n",
+        )
+        .unwrap();
+        let binding = config.model.binding();
+        assert_eq!(binding.anthropic.effort.as_deref(), Some("medium"));
+        assert!(binding.anthropic.compacts_on_server());
+        assert!(!binding.api_key_command);
+
+        // A value the provider would refuse fails at startup, not each turn.
+        let error = model("anthropic", "effort = \"loud\"\n").unwrap_err();
+        assert!(
+            format!("{error:#}").contains("[model.anthropic]"),
+            "{error:#}"
+        );
+        // Anthropic settings on another provider are a mistake.
+        let error = model("openai", "effort = \"medium\"\n").unwrap_err();
+        assert!(error.to_string().contains("only to provider"), "{error:#}");
+        // Unknown names are refused, as everywhere else in the file.
+        assert!(model("anthropic", "efort = \"medium\"\n").is_err());
     }
 }

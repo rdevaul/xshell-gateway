@@ -23,8 +23,8 @@ use xshell_execution::{
     ApprovalDecision, ApprovalPolicy, ApprovalSource, Approver, ExecutionEvent, TurnLimits,
 };
 use xshell_session::{
-    PersistenceMode, SessionClient, SessionCreation, SessionEventKind, SessionTools, TurnInput,
-    Visibility,
+    PersistenceMode, SessionClient, SessionCreation, SessionEventKind, SessionTools,
+    ShellContainment, TurnInput, Visibility,
 };
 
 /// How long a worker waits for the embedded daemon to accept connections.
@@ -336,7 +336,7 @@ message from them; your answer will be sent to them.]\n\n{}",
         let turn_id = session.client.submit_with_limits(
             session.id.clone(),
             TurnInput::Agent {
-                message: text.to_owned(),
+                message: stamped(text, crate::schedule::local_now()),
                 images: Vec::new(),
             },
             approval,
@@ -418,6 +418,9 @@ message from them; your answer will be sent to them.]\n\n{}",
                 // every turn; the session itself carries none.
                 history,
                 tools: tools.clone(),
+                // Commands run with the daemon account's authority; a
+                // confined shell needs xshell's sandbox runner first.
+                shell: ShellContainment::Ambient,
             })
         };
         let existing = client
@@ -462,6 +465,16 @@ message from them; your answer will be sent to them.]\n\n{}",
             after: 0,
         })
     }
+}
+
+/// `text` with the local time it is sent at in front. The time goes in the
+/// message, not the system prompt, so that the prompt stays the same from
+/// turn to turn and the provider can reuse its cache of the conversation.
+pub fn stamped(text: &str, now: chrono::NaiveDateTime) -> String {
+    format!(
+        "[{}, local time]\n\n{text}",
+        now.format("%A %Y-%m-%d %H:%M")
+    )
 }
 
 /// Connect to the embedded daemon, waiting while it starts.
@@ -514,6 +527,18 @@ pub fn chunks(text: &str, limit: usize) -> Result<Vec<&str>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_message_is_stamped_with_the_local_time() {
+        let now = chrono::NaiveDate::from_ymd_opt(2026, 11, 23)
+            .unwrap()
+            .and_hms_opt(9, 5, 0)
+            .unwrap();
+        assert_eq!(
+            stamped("I like tea", now),
+            "[Monday 2026-11-23 09:05, local time]\n\nI like tea"
+        );
+    }
 
     #[test]
     fn short_text_is_one_piece_and_long_text_breaks_at_lines() {

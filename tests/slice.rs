@@ -19,7 +19,9 @@ use xshell_gateway::config::{Config, Model, Shell, User, WebSearch};
 use xshell_gateway::directory::Directory;
 use xshell_gateway::gateway::{Gateway, Inbound, Job, Transport};
 use xshell_gateway::schedule::{ScheduleStore, When};
-use xshell_session::{PersistenceMode, SessionClient, SessionCreation, SessionTools, Visibility};
+use xshell_session::{
+    PersistenceMode, SessionClient, SessionCreation, SessionTools, ShellContainment, Visibility,
+};
 
 const ALICE: i64 = 1001;
 const BOB: i64 = 1002;
@@ -226,6 +228,7 @@ fn a_chat_message_becomes_a_turn_with_that_users_memory_and_tools() {
             max_history_bytes: None,
             context_tokens: None,
             reserve_output_tokens: None,
+            anthropic: Default::default(),
         },
         telegram: None,
         web_search: Some(WebSearch {
@@ -328,7 +331,23 @@ fn a_chat_message_becomes_a_turn_with_that_users_memory_and_tools() {
             ]
         );
         assert!(prompt.contains("Use web_search"), "{prompt}");
-        assert!(prompt.contains("It is now "), "{prompt}");
+        // The time is in the message, not the system prompt, which must stay
+        // the same from turn to turn for the provider's cache.
+        assert!(
+            prompt.contains("Each message starts with the local date"),
+            "{prompt}"
+        );
+        let message = requests[0]["messages"][1]["content"].as_str().unwrap();
+        assert_eq!(
+            requests[0]["messages"][1]["role"], "user",
+            "{}",
+            requests[0]
+        );
+        assert!(message.starts_with('['), "{message}");
+        assert!(
+            message.ends_with(", local time]\n\nI like tea"),
+            "{message}"
+        );
     }
 
     // Bob already has a session from an earlier build that offered fewer
@@ -347,6 +366,7 @@ fn a_chat_message_becomes_a_turn_with_that_users_memory_and_tools() {
                     ChatMessage::assistant_with_tools("an earlier answer", Vec::new()),
                 ],
                 tools: SessionTools::Only(vec!["memory_read".into()]),
+                shell: ShellContainment::Ambient,
             })
             .unwrap();
     }
