@@ -1,0 +1,81 @@
+# The live check: the gateway against a real model, on a self-hosted runner.
+# Never runs for pull requests. See docs/live-check.md.
+name: Live check
+
+on:
+  workflow_dispatch:
+    inputs:
+      endpoint:
+        description: "preferred: the endpoint in the repository variables (BG10), falling back to local qwen3:8b. fallback: local Ollama only"
+        type: choice
+        options: [preferred, fallback]
+        default: preferred
+      model:
+        description: "Model name to use instead of the SYBIL_LIVE_MODEL variable (preferred endpoint only)"
+        type: string
+        default: ""
+      xshell:
+        description: "pinned: the xshell commit in Cargo.lock. main: xshell's current main"
+        type: choice
+        options: [pinned, main]
+        default: pinned
+  schedule:
+    # Mondays 09:00 UTC, against both the pinned xshell and its main.
+    - cron: "0 9 * * 1"
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: live-check
+  cancel-in-progress: false
+
+jobs:
+  live:
+    runs-on: [self-hosted, sybil-live]
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      # One model server: run one after the other.
+      max-parallel: 1
+      matrix:
+        xshell: ${{ github.event_name == 'schedule' && fromJSON('["pinned", "main"]') || fromJSON(format('["{0}"]', inputs.xshell)) }}
+    env:
+      SYBIL_LIVE_PROVIDER: ${{ vars.SYBIL_LIVE_PROVIDER || 'ollama' }}
+      SYBIL_LIVE_BASE_URL: ${{ inputs.endpoint != 'fallback' && vars.SYBIL_LIVE_BASE_URL || '' }}
+      SYBIL_LIVE_MODEL: ${{ inputs.model || vars.SYBIL_LIVE_MODEL || '' }}
+      SYBIL_LIVE_FALLBACK_MODEL: ${{ vars.SYBIL_LIVE_FALLBACK_MODEL || 'qwen3:8b' }}
+      SYBIL_LIVE_MIN_SOFT: ${{ vars.SYBIL_LIVE_MIN_SOFT || '0' }}
+      # The key itself, and the name of the variable that holds it.
+      SYBIL_LIVE_API_KEY: ${{ secrets.SYBIL_LIVE_API_KEY }}
+      SYBIL_LIVE_API_KEY_ENV: ${{ secrets.SYBIL_LIVE_API_KEY != '' && 'SYBIL_LIVE_API_KEY' || '' }}
+      SYBIL_LIVE_RESULTS: ${{ github.workspace }}/target/live-check/run-${{ github.run_id }}-${{ matrix.xshell }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Live check
+        run: ./scripts/live-check.sh ${{ matrix.xshell == 'main' && '--xshell-main' || '' }}
+
+      - name: Keep the results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-check-${{ matrix.xshell }}
+          path: ${{ env.SYBIL_LIVE_RESULTS }}
+          retention-days: 30
+
+      - name: Report a scheduled failure
+        if: failure() && github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="Live check failing (xshell ${{ matrix.xshell }})"
+          existing=$(gh issue list --state open --search "\"$title\" in:title" --json number --jq '.[0].number')
+          body="The scheduled live check failed: $RUN_URL"
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --body "$body"
+          else
+            gh issue create --title "$title" --body "$body"
+          fi

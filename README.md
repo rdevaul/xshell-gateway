@@ -56,6 +56,8 @@ Telegram ──▶ gateway ──▶ session daemon (xshell) ──▶ model
   messages you only if something needs your attention.
 - An end-to-end test of all of the above against a fake model
   (`tests/slice.rs`).
+- A live check against a real model, run by hand or weekly on a self-hosted
+  runner ([docs/live-check.md](docs/live-check.md)).
 
 ## What is missing
 
