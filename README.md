@@ -28,6 +28,9 @@ Telegram ──▶ gateway ──▶ session daemon (xshell) ──▶ model
   prompt: the assistant's identity (`SOUL.md`, `IDENTITY.md`, `AGENTS.md`),
   the shared memory, and that user's memory. It is rebuilt each turn and
   never stored in the conversation.
+- Each message carries the local time it was sent, so the system prompt does
+  not change from minute to minute and the provider can cache the
+  conversation instead of reading it in full on every turn.
 - The memory tools work out whose memory to use from the session, never from
   what the model asks for, so one user's agent cannot reach another's.
 
@@ -63,9 +66,10 @@ Telegram ──▶ gateway ──▶ session daemon (xshell) ──▶ model
 - Discord, group chats, images and voice.
 - Skills, and signature checks on them.
 - Memory search; only whole files are read.
-- Summarizing old conversation. xshell drops the oldest turns when a
-  conversation outgrows the model, so long conversations forget their start
-  unless the agent saved it to memory.
+- Summarizing old conversation, except with an Anthropic model and
+  `context_management = "compact"`. Otherwise xshell drops the oldest turns
+  when a conversation outgrows the model, so long conversations forget their
+  start unless the agent saved it to memory.
 - Tools that need approval. A chat session has none; anything that would
   prompt is denied.
 - Running as an installed service. Use `sybild run` under your own service
@@ -131,6 +135,30 @@ api_key_env = "MY_API_KEY"
 
 Without it, a user's first message fails and the log says "this session host
 has no model profile that sends that credential to ...".
+
+**An Anthropic model.** Use `provider = "anthropic"` and put its settings
+in a `[model.anthropic]` table, with the same names as in an xshell model
+profile. `sybild check` refuses a value the provider would not accept.
+
+```toml
+[model]
+profile_name = "claude"
+provider = "anthropic"
+model = "claude-sonnet-5-5"
+base_url = "https://api.anthropic.com"
+api_key_env = "ANTHROPIC_API_KEY"
+
+[model.anthropic]
+effort = "medium"                 # set it: the default differs by model
+cache_ttl = "1h"
+context_management = "compact"
+```
+
+Set `context_management = "compact"` for any chat that will run for long.
+xshell never edits an Anthropic conversation it has already sent, so without
+it the history grows until it fills the model's context window, and from then
+on every turn fails. With it, the API summarizes the oldest part once the
+prompt reaches `compact_at_tokens` (150000 by default).
 
 **Where to start it.** Start `sybild` from an ordinary terminal or a service
 manager, not from inside an xshell session: the xshell daemon refuses

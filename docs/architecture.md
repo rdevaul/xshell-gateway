@@ -128,6 +128,14 @@ does.
 Each file is cut at 32 KiB in the prompt, and only `MEMORY.md` is included.
 Topic files are read on demand with `memory_read`.
 
+The context goes to the model ahead of the whole conversation, so it is kept
+the same from turn to turn: when any of it changes, a provider that caches
+prompts must read the whole conversation again at the full price. Nothing in
+it depends on the clock. The time is written at the start of each message
+instead (`gateway::stamped`), where it also stays in the history and tells
+the model when each message was sent. Saving to a `MEMORY.md` still changes
+the context, and costs one full read on the next turn.
+
 ## Failures
 
 - **The context provider fails:** the daemon fails the turn before asking
@@ -144,4 +152,5 @@ Topic files are read on demand with `memory_read`.
 
 In rough order: a shell confined to chosen directories (in xshell), fetching
 web pages, skills with signature checks, Discord, images, memory search, per-user time zones, and summarizing
-compaction in xshell.
+compaction in xshell for models other than Anthropic's, which compact on the server
+(`context_management = "compact"`).

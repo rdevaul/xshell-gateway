@@ -55,23 +55,20 @@ impl ContextProvider for WorkspaceContext {
         if self.config.shell(&user).is_some() {
             groups.push("shell");
         }
-        tokio::task::spawn_blocking(move || {
-            assemble(&workspace, &user, crate::schedule::local_now(), &groups).map(Some)
-        })
-        .await
-        .context("building the context stopped unexpectedly")?
+        tokio::task::spawn_blocking(move || assemble(&workspace, &user, &groups).map(Some))
+            .await
+            .context("building the context stopped unexpectedly")?
     }
 }
 
-/// The context for one of `user`'s turns, which starts at `now` local time.
-/// `groups` are the user's tool groups; the context mentions only what
-/// their agent can do.
-pub fn assemble(
-    workspace: &Workspace,
-    user: &str,
-    now: chrono::NaiveDateTime,
-    groups: &[&str],
-) -> Result<String> {
+/// The context for `user`'s turns. `groups` are the user's tool groups; the
+/// context mentions only what their agent can do.
+///
+/// It changes only when the workspace does, never with the clock: it is
+/// sent ahead of the conversation, so a change makes the provider read the
+/// whole conversation again at full price. The time goes in each message
+/// instead (see [`crate::gateway::stamped`]).
+pub fn assemble(workspace: &Workspace, user: &str, groups: &[&str]) -> Result<String> {
     let mut sections = Vec::new();
     for name in OPERATOR_FILES {
         if let Some(text) = workspace.operator_file(name)? {
@@ -83,8 +80,8 @@ pub fn assemble(
     }
     let mut conversation = format!(
         "# This conversation\n\nYou are talking with {user}. Another person's conversations \
-cannot see {user}'s memory, and you cannot see theirs. It is now {}, local time.",
-        now.format("%A %Y-%m-%d %H:%M")
+cannot see {user}'s memory, and you cannot see theirs. Each message starts with the local \
+date and time it was sent, in brackets; use the latest one as the time now."
     );
     for (group, guidance) in [
         (
@@ -172,13 +169,6 @@ mod tests {
 
     const ALL: [&str; 3] = ["memory", "schedule", "web"];
 
-    fn now() -> chrono::NaiveDateTime {
-        chrono::NaiveDate::from_ymd_opt(2026, 11, 23)
-            .unwrap()
-            .and_hms_opt(9, 5, 0)
-            .unwrap()
-    }
-
     fn workspace() -> (TempDir, Workspace) {
         let temporary = TempDir::new().unwrap();
         std::fs::write(temporary.path().join("SOUL.md"), "You are Sybil.\n").unwrap();
@@ -209,16 +199,18 @@ mod tests {
     #[test]
     fn a_users_context_has_the_identity_shared_memory_and_only_their_own() {
         let (_temporary, workspace) = workspace();
-        let context = assemble(&workspace, "alice", now(), &ALL).unwrap();
-        assert!(context.contains("It is now Monday 2026-11-23 09:05, local time."));
+        let context = assemble(&workspace, "alice", &ALL).unwrap();
+        // The time is in each message, so the context does not change with it.
+        assert!(context.contains("Each message starts with the local date and time"));
+        assert_eq!(context, assemble(&workspace, "alice", &ALL).unwrap());
         // Guidance follows the user's tools.
         assert!(context.contains("Use web_search"));
-        let memory_only = assemble(&workspace, "alice", now(), &["memory"]).unwrap();
+        let memory_only = assemble(&workspace, "alice", &["memory"]).unwrap();
         assert!(memory_only.contains("Use the memory tools"));
         assert!(!memory_only.contains("web_search"));
         assert!(!memory_only.contains("schedule tools"));
         assert!(!memory_only.contains("run_shell"));
-        let with_shell = assemble(&workspace, "alice", now(), &["memory", "shell"]).unwrap();
+        let with_shell = assemble(&workspace, "alice", &["memory", "shell"]).unwrap();
         assert!(with_shell.contains("run commands on this machine with run_shell"));
         // Operator files first and in order, then the conversation, then memory.
         let positions: Vec<_> = [
@@ -241,12 +233,12 @@ mod tests {
     fn missing_files_are_left_out_and_long_ones_are_cut() {
         let temporary = TempDir::new().unwrap();
         let workspace = Workspace::new(temporary.path().to_owned());
-        let context = assemble(&workspace, "alice", now(), &ALL).unwrap();
+        let context = assemble(&workspace, "alice", &ALL).unwrap();
         assert!(context.starts_with("# This conversation"));
         assert!(!context.contains("# Memory"));
 
         std::fs::write(temporary.path().join("SOUL.md"), "é".repeat(MAX_FILE_BYTES)).unwrap();
-        let context = assemble(&workspace, "alice", now(), &ALL).unwrap();
+        let context = assemble(&workspace, "alice", &ALL).unwrap();
         assert!(context.contains("[the rest of this file is not shown]"));
         assert!(context.len() < 2 * MAX_FILE_BYTES);
     }

@@ -23,6 +23,25 @@ base_url = "http://127.0.0.1:11434"
 # api_key_env = "OPENROUTER_API_KEY"
 # context_tokens = 32768
 
+# For an Anthropic model, use provider = "anthropic" and add a
+# [model.anthropic] table. Its names are those of an xshell model profile.
+# Set effort, because its default differs by model. A chat goes on for a
+# long time: without context_management = "compact" the conversation grows
+# until it fills the model's context window, and then every turn fails.
+#
+# [model]
+# profile_name = "claude"
+# provider = "anthropic"
+# model = "claude-sonnet-5-5"
+# base_url = "https://api.anthropic.com"
+# api_key_env = "ANTHROPIC_API_KEY"
+#
+# [model.anthropic]
+# effort = "medium"
+# cache_ttl = "1h"                  # chats pause between messages; "5m" is the default
+# context_management = "compact"    # the API summarizes old conversation
+# compact_at_tokens = 150000
+
 [telegram]
 # The NAME of the environment variable holding the bot token.
 token_env = "TELEGRAM_BOT_TOKEN"
