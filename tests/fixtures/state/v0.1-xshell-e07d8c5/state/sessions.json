@@ -1,0 +1,144 @@
+{
+  "format_version": 3,
+  "sessions": [
+    {
+      "descriptor": {
+        "access_mode": "single_user",
+        "activity": {
+          "kind": "idle"
+        },
+        "attached_clients": 0,
+        "created_at_unix_ms": 1797292569171,
+        "cwd": "@ROOT@/workspace/memory/personal/alice",
+        "host_alias": "fixture-host",
+        "host_id": "299157f7-8c55-49d1-bfc4-749a303e9b06",
+        "id": "47b3aa4f-9028-4912-93a6-7b5bcc49704e",
+        "last_active_at_unix_ms": 1797292569282,
+        "model": {
+          "api_key_env": null,
+          "base_url": "http://127.0.0.1:60281",
+          "model": "fake-model",
+          "profile_name": "fake",
+          "provider": "openai"
+        },
+        "name": "chat-alice",
+        "persistence": "durable",
+        "status": "detached",
+        "tools": {
+          "only": [
+            "memory_read",
+            "memory_list",
+            "memory_write",
+            "schedule_add",
+            "schedule_list",
+            "schedule_remove",
+            "run_shell"
+          ]
+        },
+        "user": "fixture-user",
+        "visibility": "host_only"
+      },
+      "history": [
+        {
+          "content": "I like tea",
+          "role": "user"
+        },
+        {
+          "content": "",
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "arguments": {
+                "content": "alice likes tea"
+              },
+              "id": "call_1",
+              "name": "memory_write"
+            }
+          ]
+        },
+        {
+          "content": "saved; MEMORY.md is now 16 bytes",
+          "role": "tool",
+          "tool_call_id": "call_1",
+          "tool_name": "memory_write"
+        },
+        {
+          "content": "Noted.",
+          "role": "assistant"
+        },
+        {
+          "content": "remind me to call mum in 2099",
+          "role": "user"
+        },
+        {
+          "content": "",
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "arguments": {
+                "at": "2099-01-01 09:00",
+                "prompt": "call mum"
+              },
+              "id": "call_1",
+              "name": "schedule_add"
+            }
+          ]
+        },
+        {
+          "content": "scheduled. 1: once, next 2099-01-01 09:00: call mum",
+          "role": "tool",
+          "tool_call_id": "call_1",
+          "tool_name": "schedule_add"
+        },
+        {
+          "content": "Scheduled.",
+          "role": "assistant"
+        }
+      ]
+    },
+    {
+      "descriptor": {
+        "access_mode": "single_user",
+        "activity": {
+          "kind": "idle"
+        },
+        "attached_clients": 0,
+        "created_at_unix_ms": 1797292569231,
+        "cwd": "@ROOT@/workspace/memory/personal/bob",
+        "host_alias": "fixture-host",
+        "host_id": "299157f7-8c55-49d1-bfc4-749a303e9b06",
+        "id": "2c1f5000-044b-4038-9ba2-a4bc5299a819",
+        "last_active_at_unix_ms": 1797292569249,
+        "model": {
+          "api_key_env": null,
+          "base_url": "http://127.0.0.1:60281",
+          "model": "fake-model",
+          "profile_name": "fake",
+          "provider": "openai"
+        },
+        "name": "chat-bob",
+        "persistence": "durable",
+        "status": "detached",
+        "tools": {
+          "only": [
+            "memory_read",
+            "memory_list",
+            "memory_write"
+          ]
+        },
+        "user": "fixture-user",
+        "visibility": "host_only"
+      },
+      "history": [
+        {
+          "content": "hello",
+          "role": "user"
+        },
+        {
+          "content": "Hello Bob.",
+          "role": "assistant"
+        }
+      ]
+    }
+  ]
+}

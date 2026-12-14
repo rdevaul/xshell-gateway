@@ -282,7 +282,7 @@ impl ToolProvider for ScheduleProvider {
                     description: "Schedule something for later: a reminder, or a task to do and \
 report on. When it is due, you are run with the prompt and your answer is sent to this user. \
 Give exactly one of `cron` (repeating) or `at` (once). Times are local; the current time is \
-in your instructions."
+at the start of the latest message."
                         .into(),
                     parameters: json!({
                         "type": "object",

@@ -58,6 +58,8 @@ Telegram ──▶ gateway ──▶ session daemon (xshell) ──▶ model
   (`tests/slice.rs`).
 - A live check against a real model, run by hand or weekly on a self-hosted
   runner ([docs/live-check.md](docs/live-check.md)).
+- An upgrade test: this build carries on conversations from a state
+  directory written by an older one (`tests/upgrade.rs`).
 
 ## What is missing
 

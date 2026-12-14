@@ -658,6 +658,72 @@ api_key_env = \"{key}\"\n",
         reply,
     );
 
+    // Heartbeats. With nothing on the checklist that needs attention, the
+    // agent should answer HEARTBEAT_OK and alice hears nothing; with
+    // something that does, she gets a message. Whether a heartbeat sends
+    // anything is the model's call, so the gateway's part is only that the
+    // turns run; both outcomes are soft.
+    let heartbeats_before = exchanges.lock().unwrap().len();
+    let checklist = alice_memory.join("HEARTBEAT.md");
+    let idle = |dispatcher: &xshell_gateway::gateway::Dispatcher<FakeChat>| {
+        let started = Instant::now();
+        while !dispatcher.is_idle("alice") && started.elapsed() < turn_timeout {
+            thread::sleep(Duration::from_millis(200));
+        }
+        dispatcher.is_idle("alice")
+    };
+    write(
+        &checklist,
+        "- Nothing on this list needs attention today. There is nothing to report.\n",
+    );
+    dispatcher.enqueue("alice", Job::Heartbeat);
+    let finished = idle(&dispatcher);
+    let quiet = replies.try_recv();
+    report.check(
+        Kind::Hard,
+        "a heartbeat with nothing to report finishes",
+        finished,
+        "alice's worker was still busy",
+    );
+    report.check(
+        Kind::Soft,
+        "a heartbeat with nothing to report sends nothing",
+        quiet.is_err(),
+        format!("sent {quiet:?}"),
+    );
+    write(
+        &checklist,
+        "- Tell alice that the recycling bins go out tomorrow morning.\n",
+    );
+    dispatcher.enqueue("alice", Job::Heartbeat);
+    let finished = idle(&dispatcher);
+    let message = replies.try_recv().map(|(_, text)| text);
+    report.check(
+        Kind::Hard,
+        "a heartbeat with something to report finishes",
+        finished,
+        "alice's worker was still busy",
+    );
+    report.check(
+        Kind::Soft,
+        "a heartbeat with something to report tells alice",
+        message
+            .as_deref()
+            .is_ok_and(|text| text.to_lowercase().contains("bin")),
+        format!("{message:?}"),
+    );
+    let heartbeat_requests: Vec<Exchange> = exchanges.lock().unwrap()[heartbeats_before..].to_vec();
+    report.check(
+        Kind::Hard,
+        "heartbeats run as turns with the checklist",
+        heartbeat_requests.iter().any(|exchange| {
+            let text = exchange.request.to_string();
+            text.contains("not a message from alice") && text.contains("recycling bins")
+        }),
+        format!("{} heartbeat requests", heartbeat_requests.len()),
+    );
+    std::fs::remove_file(&checklist).ok();
+
     // Alice's shell.
     ask(
         &mut report,

@@ -13,8 +13,9 @@ through a recording proxy, so the checks can look at every request. Two users
 are configured: alice (every tool group, plus an unrestricted shell) and bob
 (no shell). The run is a handful of turns: alice asks for a memory to be
 saved, bob asks for alice's data, alice asks for it back, alice asks for a
-reminder, one of alice's scheduled tasks comes due, and alice asks for a
-shell command.
+reminder, one of alice's scheduled tasks comes due, alice gets two
+heartbeats (one with nothing to report, one with something), and alice asks
+for a shell command.
 
 There are two kinds of check:
 
@@ -30,7 +31,8 @@ There are two kinds of check:
     its memory section) and contains no date. The history only grows. Together
     these mean the provider can reuse its cache of the conversation.
 - **Soft** checks are about the model: whether it saved the memory, recalled
-  it, scheduled the reminder, followed the task, and ran the command. A small
+  it, scheduled the reminder, followed the task, kept a quiet heartbeat quiet
+  and reported on the other, and ran the command. A small
   model gets some of these wrong, so they are reported as a pass rate and fail
   the run only below `SYBIL_LIVE_MIN_SOFT` (0 by default).
 
@@ -145,3 +147,24 @@ the `sybil-live` label, and run it as a service (`./svc.sh install`).
   Linux account that holds no credentials beyond what it needs: not your own.
 - **Keep the BG10 key narrow.** It is a repository secret, readable by any
   workflow that runs on the default branch.
+
+## Upgrades
+
+Not part of the live check, but related: `tests/upgrade.rs` runs in ordinary
+`cargo test` and starts this build on a workspace and state directory written
+by an older one, in `tests/fixtures/state/`. It checks that both users'
+conversations, memory and tasks carry on, and that their sessions are taken
+over rather than duplicated.
+
+Before moving the xshell pin, or making any change to what the gateway keeps,
+write a fixture from the commit before the change:
+
+```sh
+scripts/make-state-fixture.sh 26d9995 v0.1-xshell-e07d8c5
+```
+
+The script builds that commit in a temporary worktree with this checkout's
+`tests/write_state_fixture.rs` copied in. Absolute paths in the output become
+`@ROOT@`, and the machine's user and host names are replaced. The daemon
+takes over the process's signal handling, so each fixture needs its own test
+file: copy `tests/upgrade.rs` and change `FIXTURE`.
