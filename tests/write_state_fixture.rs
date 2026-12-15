@@ -22,6 +22,7 @@ use std::time::Duration;
 use xshell_gateway::config::Config;
 use xshell_gateway::directory::Directory;
 use xshell_gateway::gateway::{Gateway, Inbound, Service, Transport};
+use xshell_gateway::models::Models;
 use xshell_gateway::schedule::ScheduleStore;
 
 const ALICE: i64 = 1001;
@@ -190,9 +191,15 @@ tools = ["memory"]
 
     let directory = Arc::new(Directory::default());
     let store = Arc::new(ScheduleStore::new(&config.workspace));
+    let models = Arc::new(Models::load(Arc::clone(&config)));
     let daemon = {
-        let daemon =
-            xshell_gateway::daemon(&config, Arc::clone(&directory), Arc::clone(&store)).unwrap();
+        let daemon = xshell_gateway::daemon(
+            &config,
+            Arc::clone(&directory),
+            Arc::clone(&store),
+            Arc::clone(&models),
+        )
+        .unwrap();
         let arguments = xshell_gateway::daemon_arguments(&config);
         thread::spawn(move || daemon.run_with_args(arguments))
     };
@@ -206,6 +213,7 @@ tools = ["memory"]
         Arc::clone(&config),
         directory,
         store,
+        models,
         [chat as Arc<dyn Transport>],
     )
     .unwrap();

@@ -19,6 +19,7 @@ pub mod gateway;
 pub mod heartbeat;
 pub mod mattermost;
 pub mod memory;
+pub mod models;
 pub mod schedule;
 pub mod scheduler;
 pub mod telegram;
@@ -33,8 +34,9 @@ use xshell_execution::ToolRegistry;
 use xshell_session::daemon::Daemon;
 
 /// The session daemon with the assistant's tools and context compiled in.
-/// `directory` and `store` are shared with the gateway, which records each
-/// user's session in the one and runs due tasks from the other.
+/// `directory`, `store` and `models` are shared with the gateway, which
+/// records each user's session in the first, runs due tasks from the second
+/// and records what each conversation did in the third.
 ///
 /// Every tool group is compiled in; which of them a user's agent can use is
 /// decided by that user's session (see [`config::Config::session_tools`]).
@@ -42,6 +44,7 @@ pub fn daemon(
     config: &Arc<config::Config>,
     directory: Arc<directory::Directory>,
     store: Arc<schedule::ScheduleStore>,
+    models: Arc<models::Models>,
 ) -> Result<Daemon> {
     let workspace = workspace::Workspace::new(config.workspace.clone());
     let mut tools = ToolRegistry::builder()
@@ -51,6 +54,10 @@ pub fn daemon(
         )))
         .provider(Arc::new(schedule::ScheduleProvider::new(
             store,
+            Arc::clone(&directory),
+        )))
+        .provider(Arc::new(models::StatusProvider::new(
+            models,
             Arc::clone(&directory),
         )));
     if let Some(search) = &config.web_search {

@@ -10,7 +10,7 @@ workspace = "/srv/sybil/workspace"
 state_directory = "/srv/sybil/state"
 
 # Optional xshell configuration for the embedded daemon: model profiles,
-# limits, auditing. Required when [model] names api_key_env: the daemon only
+# limits, auditing. Required when a model names api_key_env: the daemon only
 # sends a credential to an endpoint one of its own [models.NAME] profiles
 # names with the same provider, base_url and api_key_env.
 # xshell_config = "/srv/sybil/xshell.toml"
@@ -41,6 +41,30 @@ base_url = "http://127.0.0.1:11434"
 # cache_ttl = "1h"                  # chats pause between messages; "5m" is the default
 # context_management = "compact"    # the API summarizes old conversation
 # compact_at_tokens = 150000
+
+# To let users switch between models, name each in a [models.NAME] section
+# instead of [model], and list the ones users get; the first is where they
+# start. A user's own `models` list replaces this one. A model's `fallback`
+# answers when it fails before doing anything. See "Models" in the README.
+#
+# default_models = ["claude", "local"]
+#
+# [models.claude]
+# provider = "anthropic"
+# model = "claude-sonnet-5-5"
+# base_url = "https://api.anthropic.com"
+# api_key_env = "ANTHROPIC_API_KEY"
+# context_tokens = 200000
+# fallback = "local"
+#
+# [models.claude.anthropic]
+# effort = "medium"
+# context_management = "compact"
+#
+# [models.local]
+# provider = "ollama"
+# model = "qwen3:8b"
+# base_url = "http://127.0.0.1:11434"
 
 [telegram]
 # The NAME of the environment variable holding the bot token.

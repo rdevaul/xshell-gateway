@@ -18,6 +18,7 @@ use tempfile::TempDir;
 use xshell_gateway::config::{Config, Model, Shell, User};
 use xshell_gateway::directory::Directory;
 use xshell_gateway::gateway::{Gateway, Inbound, Service, Transport};
+use xshell_gateway::models::Models;
 use xshell_gateway::schedule::{ScheduleStore, When};
 use xshell_session::SessionClient;
 
@@ -144,7 +145,7 @@ fn upgrade_from(fixture: &str) {
         workspace: root.join("workspace"),
         state_directory: root.join("state"),
         xshell_config: Some(xshell_config),
-        model: Model {
+        model: Some(Model {
             // The fixture's sessions were bound to another fake model's
             // address, so the gateway updates their binding too.
             profile_name: Some("fake".into()),
@@ -156,7 +157,10 @@ fn upgrade_from(fixture: &str) {
             context_tokens: None,
             reserve_output_tokens: None,
             anthropic: Default::default(),
-        },
+            fallback: None,
+        }),
+        models: Default::default(),
+        default_models: None,
         telegram: None,
         mattermost: None,
         web_search: None,
@@ -169,6 +173,7 @@ fn upgrade_from(fixture: &str) {
                 home: None,
                 tools: None,
                 shell: Some(Shell::Unrestricted),
+                models: None,
             },
             User {
                 name: "bob".into(),
@@ -177,6 +182,7 @@ fn upgrade_from(fixture: &str) {
                 home: None,
                 tools: Some(vec!["memory".into()]),
                 shell: None,
+                models: None,
             },
         ],
     });
@@ -184,9 +190,15 @@ fn upgrade_from(fixture: &str) {
 
     let directory = Arc::new(Directory::default());
     let store = Arc::new(ScheduleStore::new(&config.workspace));
+    let models = Arc::new(Models::load(Arc::clone(&config)));
     {
-        let daemon =
-            xshell_gateway::daemon(&config, Arc::clone(&directory), Arc::clone(&store)).unwrap();
+        let daemon = xshell_gateway::daemon(
+            &config,
+            Arc::clone(&directory),
+            Arc::clone(&store),
+            Arc::clone(&models),
+        )
+        .unwrap();
         let arguments = xshell_gateway::daemon_arguments(&config);
         thread::spawn(move || daemon.run_with_args(arguments));
     }
@@ -200,6 +212,7 @@ fn upgrade_from(fixture: &str) {
         Arc::clone(&config),
         directory,
         store,
+        models,
         [chat as Arc<dyn Transport>],
     )
     .unwrap();
