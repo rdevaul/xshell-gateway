@@ -141,6 +141,12 @@ fn check(config: &Config) -> Result<()> {
                 .map(|fallback| format!(", falls back to {fallback}"))
                 .unwrap_or_default()
         );
+        if let Some(reader) = &model.subagent_model {
+            println!("    subagents on {reader}");
+        }
+        if let Some(actor) = &model.tool_model {
+            println!("    subagents that use tools on {actor}");
+        }
     }
     match &config.telegram {
         Some(telegram) => {

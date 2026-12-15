@@ -2159,7 +2159,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 [[package]]
 name = "xshell-adapters"
 version = "0.2.0"
-source = "git+https://github.com/rdevaul/xshell?branch=main#4fd9a6ec58c68302071ac61bdf6b7362b6217dad"
+source = "git+https://github.com/rdevaul/xshell?branch=feat%2Fsubagent-models#3fdab73b2083c0525386a59505b138659365d4d4"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -2174,7 +2174,7 @@ dependencies = [
 [[package]]
 name = "xshell-audit"
 version = "0.2.0"
-source = "git+https://github.com/rdevaul/xshell?branch=main#4fd9a6ec58c68302071ac61bdf6b7362b6217dad"
+source = "git+https://github.com/rdevaul/xshell?branch=feat%2Fsubagent-models#3fdab73b2083c0525386a59505b138659365d4d4"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -2196,7 +2196,7 @@ dependencies = [
 [[package]]
 name = "xshell-core"
 version = "0.2.0"
-source = "git+https://github.com/rdevaul/xshell?branch=main#4fd9a6ec58c68302071ac61bdf6b7362b6217dad"
+source = "git+https://github.com/rdevaul/xshell?branch=feat%2Fsubagent-models#3fdab73b2083c0525386a59505b138659365d4d4"
 dependencies = [
  "serde",
  "serde_json",
@@ -2206,7 +2206,7 @@ dependencies = [
 [[package]]
 name = "xshell-execution"
 version = "0.2.0"
-source = "git+https://github.com/rdevaul/xshell?branch=main#4fd9a6ec58c68302071ac61bdf6b7362b6217dad"
+source = "git+https://github.com/rdevaul/xshell?branch=feat%2Fsubagent-models#3fdab73b2083c0525386a59505b138659365d4d4"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2254,7 +2254,7 @@ dependencies = [
 [[package]]
 name = "xshell-platform"
 version = "0.2.0"
-source = "git+https://github.com/rdevaul/xshell?branch=main#4fd9a6ec58c68302071ac61bdf6b7362b6217dad"
+source = "git+https://github.com/rdevaul/xshell?branch=feat%2Fsubagent-models#3fdab73b2083c0525386a59505b138659365d4d4"
 dependencies = [
  "anyhow",
  "libc",
@@ -2263,7 +2263,7 @@ dependencies = [
 [[package]]
 name = "xshell-pty"
 version = "0.2.0"
-source = "git+https://github.com/rdevaul/xshell?branch=main#4fd9a6ec58c68302071ac61bdf6b7362b6217dad"
+source = "git+https://github.com/rdevaul/xshell?branch=feat%2Fsubagent-models#3fdab73b2083c0525386a59505b138659365d4d4"
 dependencies = [
  "anyhow",
  "libc",
@@ -2274,7 +2274,7 @@ dependencies = [
 [[package]]
 name = "xshell-session"
 version = "0.2.0"
-source = "git+https://github.com/rdevaul/xshell?branch=main#4fd9a6ec58c68302071ac61bdf6b7362b6217dad"
+source = "git+https://github.com/rdevaul/xshell?branch=feat%2Fsubagent-models#3fdab73b2083c0525386a59505b138659365d4d4"
 dependencies = [
  "anyhow",
  "async-trait",

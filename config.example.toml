@@ -45,7 +45,9 @@ base_url = "http://127.0.0.1:11434"
 # To let users switch between models, name each in a [models.NAME] section
 # instead of [model], and list the ones users get; the first is where they
 # start. A user's own `models` list replaces this one. A model's `fallback`
-# answers when it fails before doing anything. See "Models" in the README.
+# answers when it fails before doing anything. `subagent_model` and
+# `tool_model` name the models its subagents run on: reading ones, and those
+# given the agent's tools. See "Models" in the README.
 #
 # default_models = ["claude", "local"]
 #
@@ -56,6 +58,7 @@ base_url = "http://127.0.0.1:11434"
 # api_key_env = "ANTHROPIC_API_KEY"
 # context_tokens = 200000
 # fallback = "local"
+# subagent_model = "local"
 #
 # [models.claude.anthropic]
 # effort = "medium"
@@ -110,8 +113,10 @@ active_hours = "08:00-22:00"
 #   memory    read and write the user's own memory; read shared memory
 #   schedule  reminders and scheduled tasks
 #   web       web_search (needs [web_search] above)
+#   subagents delegate_task, handing a task to a subagent
 # Without `tools`, a user gets memory and schedule, plus web when
-# [web_search] is configured.
+# [web_search] is configured, plus subagents when one of their models names
+# a subagent_model or tool_model.
 #
 # `shell = "unrestricted"` lets a user's agent run any command on this
 # machine without asking, as the account sybild runs under. It is NOT

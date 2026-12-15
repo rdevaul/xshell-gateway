@@ -105,13 +105,42 @@ fn says(content: &str) -> (u16, String) {
     (200, format!("data: {chunk}\n\ndata: [DONE]\n\n"))
 }
 
+/// `says`, and the provider counts `prompt_tokens` in the request.
+fn says_counted(content: &str, prompt_tokens: u64) -> (u16, String) {
+    let chunk = json!({"choices": [{"delta": {"content": content}}]});
+    let usage =
+        json!({"choices": [], "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": 5}});
+    (
+        200,
+        format!("data: {chunk}\n\ndata: {usage}\n\ndata: [DONE]\n\n"),
+    )
+}
+
 fn calls(name: &str) -> (u16, String) {
+    calls_with(name, json!({}))
+}
+
+fn calls_with(name: &str, arguments: Value) -> (u16, String) {
     let chunk = json!({"choices": [{"delta": {"tool_calls": [{
         "index": 0,
         "id": "call_1",
-        "function": {"name": name, "arguments": "{}"},
+        "function": {"name": name, "arguments": arguments.to_string()},
     }]}}]});
     (200, format!("data: {chunk}\n\ndata: [DONE]\n\n"))
+}
+
+/// The names of the tools `request` offers.
+fn offered(request: &Value) -> Vec<String> {
+    request["tools"]
+        .as_array()
+        .map(|tools| {
+            tools
+                .iter()
+                .filter_map(|tool| tool["function"]["name"].as_str())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// A refusal xshell does not retry, so the turn fails at once.
@@ -151,11 +180,25 @@ fn a_user_switches_models_keeping_the_conversation_and_a_fallback_says_so() {
         // Back on big, which asks which model it is.
         calls("session_status"),
         says("I'm big."),
-        // Big asks for a tool, then fails: not tried again elsewhere.
+        // Big asks for a tool, then fails: not tried again elsewhere. (Were
+        // it tried again, small would take the next response, and the test
+        // would see small's requests grow.)
         calls("memory_list"),
         refuses(),
-        // Only taken if that turn were wrongly tried again.
-        says("small should not answer this"),
+        // Big hands a task to a read-only subagent, which runs on small.
+        calls_with(
+            "delegate_task",
+            json!({"task": "List the user's notes.", "tools": "read_only"}),
+        ),
+        says_counted("There are no notes.", 777),
+        says_counted("You haven't saved anything yet.", 54_321),
+        // And one that may act, which runs on solo.
+        calls_with(
+            "delegate_task",
+            json!({"task": "Save that the user likes tea.", "tools": "inherit"}),
+        ),
+        says("Saved."),
+        says("Noted."),
     ]);
     let config: Config = toml::from_str(&format!(
         r#"
@@ -169,6 +212,8 @@ model = "big-1"
 base_url = "{base_url}"
 context_tokens = 100000
 fallback = "small"
+subagent_model = "small"
+tool_model = "solo"
 
 [models.small]
 provider = "openai"
@@ -353,6 +398,44 @@ models = ["solo"]
         "{status}"
     );
     assert!(status.contains("Conversation: "), "{status}");
+    assert!(
+        status.contains("Subagents: small, or solo for those that use tools"),
+        "{status}"
+    );
+
+    // Big's subagents run on the models big names for them. Solo is not
+    // on Alice's list: subagent models come with the model, not the user.
+    assert_eq!(
+        ask(ALICE, "what have I saved?"),
+        "You haven't saved anything yet."
+    );
+    let reader = requests_for("small-1").pop().unwrap();
+    let said = conversation(&reader);
+    assert!(
+        said.iter().any(|text| text == "List the user's notes."),
+        "{said:?}"
+    );
+    // A read-only subagent gets only the tools that read, and none to
+    // delegate with.
+    let tools = offered(&reader);
+    assert!(tools.contains(&"memory_list".to_owned()), "{tools:?}");
+    assert!(!tools.contains(&"memory_write".to_owned()), "{tools:?}");
+    assert!(!tools.contains(&"delegate_task".to_owned()), "{tools:?}");
+    // The context is the provider's count of big's last request, not the
+    // subagent's.
+    let status = ask(ALICE, "!status");
+    assert!(
+        status.contains("the last request was 54,321 tokens, 54% of big's 100,000"),
+        "{status}"
+    );
+
+    assert_eq!(ask(ALICE, "remember that I like tea"), "Noted.");
+    let actor = requests_for("solo-1");
+    assert_eq!(actor.len(), 1);
+    let tools = offered(&actor[0]);
+    assert!(tools.contains(&"memory_write".to_owned()), "{tools:?}");
+    assert!(!tools.contains(&"delegate_task".to_owned()), "{tools:?}");
+    assert!(offered(&requests_for("big-1").pop().unwrap()).contains(&"delegate_task".to_owned()));
 
     // Pat has only one model, and can't switch to anyone else's.
     assert_eq!(
@@ -363,7 +446,7 @@ models = ["solo"]
         ask(PAT, "!model"),
         "You're talking with solo (solo-1). It's the only model set up for you."
     );
-    assert_eq!(count(), 8);
+    assert_eq!(count(), 14);
 
     // SAFETY: kill(2) has no memory-safety preconditions; the daemon in this
     // process handles SIGTERM as a shutdown request.

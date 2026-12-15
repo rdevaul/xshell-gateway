@@ -158,6 +158,8 @@ fn upgrade_from(fixture: &str) {
             reserve_output_tokens: None,
             anthropic: Default::default(),
             fallback: None,
+            subagent_model: None,
+            tool_model: None,
         }),
         models: Default::default(),
         default_models: None,

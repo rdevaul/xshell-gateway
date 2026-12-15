@@ -588,14 +588,14 @@ the earlier conversation."
         if session.model == name {
             return Ok(());
         }
-        let model = self
-            .models
-            .model(name)
+        let binding = self
+            .config
+            .binding(name)
             .with_context(|| format!("there is no model {name}"))?;
         let snapshot = session.client.snapshot(session.id.clone())?;
         session.client.update(
             session.id.clone(),
-            model.binding(),
+            binding,
             snapshot.descriptor.cwd,
             snapshot.history,
         )?;
@@ -770,10 +770,9 @@ the earlier conversation."
             ));
         }
         let model = self
-            .models
-            .model(&model_name)
-            .with_context(|| format!("there is no model {model_name}"))?
-            .binding();
+            .config
+            .binding(&model_name)
+            .with_context(|| format!("there is no model {model_name}"))?;
         let tools = SessionTools::Only(self.config.session_tools(&self.user));
         let creation = |history: Vec<ChatMessage>| -> Result<SessionCreation> {
             Ok(SessionCreation {

@@ -136,6 +136,8 @@ mod tests {
                 anthropic: Default::default(),
                 reserve_output_tokens: None,
                 fallback: None,
+                subagent_model: None,
+                tool_model: None,
             }),
             models: Default::default(),
             default_models: None,
