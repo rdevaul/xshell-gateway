@@ -315,7 +315,10 @@ async fn direct_messages_arrive_answers_go_out_and_a_reconnect_misses_nothing() 
     until("the WebSocket", || state.lock().unwrap().connections == 1).await;
 
     // Posts that are not a person's direct message are skipped.
-    let now = chrono::Utc::now().timestamp_millis();
+    // The transport starts from its own clock once the server says hello,
+    // which can be a few milliseconds after this. Date the posts a second
+    // ahead so that the post missed during the drop is newer than that start.
+    let now = chrono::Utc::now().timestamp_millis() + 1_000;
     for push in [
         posted("D", post("p1", "bot1", "dm-u-rich", "my own answer", now)),
         posted("O", post("p2", "u-rich", "town-square", "hi all", now)),
