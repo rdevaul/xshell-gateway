@@ -125,6 +125,16 @@ impl Transport for Telegram {
         }
         Ok(())
     }
+
+    async fn typing(&self, chat: &str) -> Result<()> {
+        let _sent: bool = self
+            .call(
+                "sendChatAction",
+                json!({"chat_id": chat.parse::<i64>()?, "action": "typing"}),
+            )
+            .await?;
+        Ok(())
+    }
 }
 
 #[derive(Deserialize)]

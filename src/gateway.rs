@@ -29,6 +29,9 @@ use xshell_session::{
 
 /// How long a worker waits for the embedded daemon to accept connections.
 const DAEMON_READY_TIMEOUT: Duration = Duration::from_secs(30);
+/// How often a typing indicator is renewed while a turn runs; the services
+/// show one for about five seconds.
+const TYPING_EVERY: Duration = Duration::from_secs(4);
 /// How long one events request waits for something to happen.
 const EVENT_WAIT_MS: u64 = 1000;
 /// What a user is told when their turn fails. Details go to the log: a
@@ -42,12 +45,18 @@ const REFUSED_REPLY: &str = "Sorry, I'm not set up to talk with this account.";
 #[serde(rename_all = "snake_case")]
 pub enum Service {
     Telegram,
+    Mattermost,
+}
+
+impl Service {
+    pub const ALL: [Service; 2] = [Service::Telegram, Service::Mattermost];
 }
 
 impl std::fmt::Display for Service {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
             Service::Telegram => "Telegram",
+            Service::Mattermost => "Mattermost",
         })
     }
 }
@@ -77,6 +86,10 @@ pub trait Transport: Send + Sync + 'static {
     /// chat's id is the account's.
     async fn direct_chat(&self, account: &str) -> Result<String> {
         Ok(account.to_owned())
+    }
+    /// Show that an answer is being written in `chat`, for a few seconds.
+    async fn typing(&self, _chat: &str) -> Result<()> {
+        Ok(())
     }
 }
 
@@ -346,7 +359,12 @@ impl Worker {
         };
         match job {
             Job::Chat(message) => {
-                let reply = match self.turn(&message.text) {
+                let typing = self.typing(message.service, &message.chat);
+                let outcome = self.turn(&message.text);
+                if let Some(typing) = typing {
+                    typing.abort();
+                }
+                let reply = match outcome {
                     Outcome::Answer(answer) => answer,
                     Outcome::Failed => FAILED_REPLY.to_owned(),
                 };
@@ -387,6 +405,19 @@ message from them; your answer will be sent to them.]\n\n{}",
                 Some((chat, reply))
             }
         }
+    }
+
+    /// Keep a typing indicator up in `chat` until the task is aborted.
+    fn typing(&self, service: Service, chat: &str) -> Option<tokio::task::JoinHandle<()>> {
+        let transport = Arc::clone(self.transports.get(&service)?);
+        let chat = chat.to_owned();
+        Some(self.runtime.spawn(async move {
+            loop {
+                // Only a nicety: a failure is not worth a log line each time.
+                let _ = transport.typing(&chat).await;
+                tokio::time::sleep(TYPING_EVERY).await;
+            }
+        }))
     }
 
     /// Run one turn for `text`. A failure to reach the daemon is logged and

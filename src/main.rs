@@ -8,7 +8,8 @@ use std::sync::Arc;
 use std::thread;
 use xshell_gateway::config::Config;
 use xshell_gateway::directory::Directory;
-use xshell_gateway::gateway::{Gateway, Transport};
+use xshell_gateway::gateway::{Gateway, Service, Transport};
+use xshell_gateway::mattermost::Mattermost;
 use xshell_gateway::schedule::ScheduleStore;
 use xshell_gateway::telegram::Telegram;
 
@@ -63,6 +64,28 @@ fn run(config: Config) -> Result<()> {
     if let Some(telegram) = &config.telegram {
         transports.push(Arc::new(Telegram::from_env(&telegram.token_env)?));
     }
+    if let Some(mattermost) = &config.mattermost {
+        let usernames = config
+            .users
+            .iter()
+            .filter_map(|user| user.mattermost.clone())
+            .collect();
+        transports.push(Arc::new(Mattermost::from_config(mattermost, usernames)?));
+    }
+    for user in &config.users {
+        for (service, _) in user.accounts() {
+            let configured = match service {
+                Service::Telegram => config.telegram.is_some(),
+                Service::Mattermost => config.mattermost.is_some(),
+            };
+            if !configured {
+                eprintln!(
+                    "sybild: {} has a {service} account, but {service} is not configured",
+                    user.name
+                );
+            }
+        }
+    }
     if transports.is_empty() {
         eprintln!("sybild: no chat service is configured; running the session daemon only");
     } else {
@@ -108,6 +131,23 @@ fn check(config: &Config) -> Result<()> {
         }
         None => println!("telegram: not configured"),
     }
+    match &config.mattermost {
+        Some(mattermost) => {
+            let set =
+                std::env::var_os(&mattermost.token_env).is_some_and(|token| !token.is_empty());
+            println!(
+                "mattermost: {}, token from {} ({})",
+                mattermost.url,
+                mattermost.token_env,
+                if set { "set" } else { "NOT SET" }
+            );
+            if let Err(problem) = xshell_gateway::tls::client_config(mattermost.ca_file.as_deref())
+            {
+                println!("PROBLEM: {problem:#}");
+            }
+        }
+        None => println!("mattermost: not configured"),
+    }
     match &config.heartbeat {
         Some(heartbeat) => println!(
             "heartbeat: every {} minutes{}",
@@ -129,7 +169,13 @@ fn check(config: &Config) -> Result<()> {
         let accounts: Vec<String> = user
             .accounts()
             .into_iter()
-            .map(|(service, account)| format!("{service} {account}"))
+            .map(|(service, account)| {
+                let home = match user.home {
+                    Some(home) if home == service => " (home)",
+                    _ => "",
+                };
+                format!("{service} {account}{home}")
+            })
             .collect();
         let account = match accounts.is_empty() {
             true => "no chat account".to_owned(),

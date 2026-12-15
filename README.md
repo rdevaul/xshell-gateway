@@ -13,7 +13,8 @@ identity, talking to several people, each with their own memory.
 `sybild` is one process:
 
 ```text
-Telegram ──▶ gateway ──▶ session daemon (xshell) ──▶ model
+Telegram   ─┐
+Mattermost ─┴▶ gateway ──▶ session daemon (xshell) ──▶ model
                 │              ├─ one session per user
                 │              ├─ memory tools      (compiled in)
                 │              └─ per-turn context  (compiled in)
@@ -38,12 +39,14 @@ Telegram ──▶ gateway ──▶ session daemon (xshell) ──▶ model
 
 ## What works
 
-- Telegram private chats by long polling; messages from accounts that are
-  not configured users are refused.
+- Telegram private chats by long polling, and Mattermost direct messages
+  over its WebSocket API, in one process, either or both. Messages from
+  accounts that are not configured users are refused.
 - One conversation per user, kept across restarts.
 - `memory_read`, `memory_list` and `memory_write` on a per-user memory tree,
   plus read-only shared memory.
-- Identity, memory and the current time in every turn's system prompt.
+- Identity and memory in every turn's system prompt, and the local time on
+  every message.
 - **Scheduled tasks.** Ask the assistant to remind you of something or to do
   something later or regularly ("every weekday at 9, tell me what's on my
   list"). It keeps the task with `schedule_add`, `schedule_list` and
@@ -67,7 +70,9 @@ Telegram ──▶ gateway ──▶ session daemon (xshell) ──▶ model
   search returns titles and snippets, not pages.
 - A confined shell. Shell access is all or nothing today; confining it to
   chosen directories is being designed in xshell.
-- Discord, group chats, images and voice.
+- Channels and group chats (only direct messages are answered), Discord,
+  images and voice.
+- A model per user. Every user's conversation goes to the one `[model]`.
 - Skills, and signature checks on them.
 - Memory search; only whole files are read.
 - Summarizing old conversation, except with an Anthropic model and
@@ -167,6 +172,59 @@ prompt reaches `compact_at_tokens` (150000 by default).
 **Where to start it.** Start `sybild` from an ordinary terminal or a service
 manager, not from inside an xshell session: the xshell daemon refuses
 connections from its own child processes.
+
+## Mattermost
+
+The assistant can be a Mattermost bot, alongside Telegram or instead of it.
+
+1. A system admin enables bot accounts (System Console → Integrations → Bot
+   Accounts) and creates one (Integrations → Bot Accounts → Add Bot Account).
+   Keep its access token. A bot account does not sign in through the
+   server's single sign-on, so this works on a server that uses SSO.
+2. Configure the server and each user's Mattermost username:
+
+```toml
+[mattermost]
+url = "https://chat.example.com"
+token_env = "MATTERMOST_BOT_TOKEN"
+
+[[users]]
+name = "pat"
+mattermost = "pat.jones"
+```
+
+3. Users send the bot a direct message. Posts in channels and group
+   messages are ignored.
+
+`sybild` connects out to the server, as it does to Telegram: it opens no
+port. It looks each username up when it connects and from then on matches
+senders by user id. If the connection drops, it reconnects and fetches what
+was sent to it meanwhile; messages sent while `sybild` is not running are not
+fetched.
+
+**Certificates.** The server's certificate is checked against the
+certificate authorities the system trusts (the macOS keychains, or the Linux
+certificate bundle), so a server with a certificate from your organization's
+own authority works on machines that have it installed. For a machine that
+does not, `ca_file = "/path/to/root.pem"` in `[mattermost]` adds authorities.
+`sybild check` reports a `ca_file` it cannot use.
+
+**Both services.** One user can have a Telegram and a Mattermost account:
+it is one person, with one conversation and one memory, whichever they write
+from. Each answer goes back where the message came from. Heartbeats and
+scheduled tasks go to the service named by `home`:
+
+```toml
+[[users]]
+name = "rich"
+telegram_id = 111111111
+mattermost = "rich"
+home = "telegram"
+```
+
+To keep work and home apart, with separate memory and conversations,
+configure two users instead, one with each account. Note that every user's
+turns go to the same `[model]`.
 
 ## Tools and who gets them
 

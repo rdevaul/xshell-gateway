@@ -56,6 +56,40 @@ impl Transport for FakeChat {
     }
 }
 
+/// A second chat service, for users with an account on each. Direct chats
+/// are `dm-ACCOUNT`.
+struct FakeWorkChat {
+    inbound: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<Inbound>>,
+    sent: Mutex<mpsc::Sender<(String, String)>>,
+}
+
+#[async_trait]
+impl Transport for FakeWorkChat {
+    fn service(&self) -> Service {
+        Service::Mattermost
+    }
+
+    async fn receive(&self) -> anyhow::Result<Vec<Inbound>> {
+        match self.inbound.lock().await.recv().await {
+            Some(message) => Ok(vec![message]),
+            None => std::future::pending().await,
+        }
+    }
+
+    async fn send(&self, chat: &str, text: &str) -> anyhow::Result<()> {
+        let _ = self
+            .sent
+            .lock()
+            .unwrap()
+            .send((chat.to_owned(), text.to_owned()));
+        Ok(())
+    }
+
+    async fn direct_chat(&self, account: &str) -> anyhow::Result<String> {
+        Ok(format!("dm-{account}"))
+    }
+}
+
 /// A chat-completions endpoint that answers with `responses` in order and
 /// keeps each request body.
 fn fake_model(responses: Vec<String>) -> (String, Arc<Mutex<Vec<serde_json::Value>>>) {
@@ -207,6 +241,9 @@ fn a_chat_message_becomes_a_turn_with_that_users_memory_and_tools() {
         says("Done."),
         calls("run_shell", serde_json::json!({"command": "rm marker"})),
         says("I couldn't remove it."),
+        // Bob, at work.
+        says("Hello from work, Bob."),
+        says("Stand-up in five minutes."),
     ]);
     // An unrestricted shell needs the daemon's ceiling raised. The xshell
     // approval policy still applies to it: here the operator denies `rm`.
@@ -236,6 +273,7 @@ fn a_chat_message_becomes_a_turn_with_that_users_memory_and_tools() {
             anthropic: Default::default(),
         },
         telegram: None,
+        mattermost: None,
         web_search: Some(WebSearch {
             backend: "searxng".into(),
             url: Some(search_url),
@@ -246,6 +284,8 @@ fn a_chat_message_becomes_a_turn_with_that_users_memory_and_tools() {
             User {
                 name: "alice".into(),
                 telegram_id: Some(ALICE),
+                mattermost: None,
+                home: None,
                 // Everything, including a shell.
                 tools: None,
                 shell: Some(Shell::Unrestricted),
@@ -253,6 +293,9 @@ fn a_chat_message_becomes_a_turn_with_that_users_memory_and_tools() {
             User {
                 name: "bob".into(),
                 telegram_id: Some(BOB),
+                // Bob is on both services, and his tasks go to work.
+                mattermost: Some("bob.b".into()),
+                home: Some(Service::Mattermost),
                 // No web and no shell.
                 tools: Some(["memory", "schedule"].map(String::from).to_vec()),
                 shell: None,
@@ -277,11 +320,17 @@ fn a_chat_message_becomes_a_turn_with_that_users_memory_and_tools() {
         inbound: tokio::sync::Mutex::new(inbound),
         sent: Mutex::new(sent),
     });
+    let (to_work, work_inbound) = tokio::sync::mpsc::unbounded_channel();
+    let (work_sent, work_replies) = mpsc::channel();
+    let work = Arc::new(FakeWorkChat {
+        inbound: tokio::sync::Mutex::new(work_inbound),
+        sent: Mutex::new(work_sent),
+    });
     let gateway = Gateway::new(
         Arc::clone(&config),
         directory,
         store,
-        [chat as Arc<dyn Transport>],
+        [chat as Arc<dyn Transport>, work as Arc<dyn Transport>],
     )
     .unwrap();
     let dispatcher = gateway.dispatcher();
@@ -511,6 +560,51 @@ fn a_chat_message_becomes_a_turn_with_that_users_memory_and_tools() {
         );
         assert!(system_prompt(&requests[12]).contains("run_shell"));
     }
+
+    // Bob writes from his other service: the answer goes back there, and
+    // it is the same conversation. An account on one service is nobody's
+    // on the other.
+    let ask_at_work = |sender: &str, text: &str| {
+        to_work
+            .send(Inbound {
+                service: Service::Mattermost,
+                sender: sender.into(),
+                chat: format!("dm-{sender}"),
+                text: text.into(),
+            })
+            .unwrap();
+        work_replies.recv_timeout(REPLY_TIMEOUT).expect("no reply")
+    };
+    assert_eq!(
+        ask_at_work("bob.b", "morning"),
+        ("dm-bob.b".to_owned(), "Hello from work, Bob.".to_owned())
+    );
+    assert!(
+        requests.lock().unwrap()[16]
+            .to_string()
+            .contains("Still here, Bob.")
+    );
+    let (_, refused) = ask_at_work(&BOB.to_string(), "hello");
+    assert!(refused.contains("not set up"), "{refused}");
+    // His task goes to his home service, not the one he wrote from last.
+    let task = schedule
+        .add(
+            "bob",
+            When::At("2099-01-01 09:00".into()),
+            "stand-up",
+            xshell_gateway::schedule::local_now(),
+        )
+        .unwrap();
+    dispatcher.enqueue("bob", Job::Scheduled(task));
+    assert_eq!(
+        work_replies.recv_timeout(REPLY_TIMEOUT).unwrap(),
+        (
+            "dm-bob.b".to_owned(),
+            "Stand-up in five minutes.".to_owned()
+        )
+    );
+    assert!(replies.try_recv().is_err());
+    assert_eq!(requests.lock().unwrap().len(), 18);
 
     // Stop the daemon the way a service manager would.
     // SAFETY: kill(2) has no memory-safety preconditions; the daemon in this

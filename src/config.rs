@@ -25,6 +25,8 @@ pub struct Config {
     pub model: Model,
     #[serde(default)]
     pub telegram: Option<Telegram>,
+    #[serde(default)]
+    pub mattermost: Option<Mattermost>,
     /// Web search for the `web` tool group; absent means no web tools.
     #[serde(default)]
     pub web_search: Option<WebSearch>,
@@ -162,6 +164,22 @@ pub struct Telegram {
     pub token_env: String,
 }
 
+/// A Mattermost server, reached as a bot account (see
+/// [`crate::mattermost`]).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Mattermost {
+    /// The server's address, such as `https://chat.example.com`.
+    pub url: String,
+    /// The name of the environment variable holding the bot's access
+    /// token. The token itself never goes in this file.
+    pub token_env: String,
+    /// A PEM file of certificate authorities to trust for this server, in
+    /// addition to the system's.
+    #[serde(default)]
+    pub ca_file: Option<PathBuf>,
+}
+
 /// One person the assistant talks to.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -173,6 +191,13 @@ pub struct User {
     /// refused.
     #[serde(default)]
     pub telegram_id: Option<i64>,
+    /// The user's Mattermost username, without the `@`.
+    #[serde(default)]
+    pub mattermost: Option<String>,
+    /// Where heartbeats and scheduled tasks reach a user with accounts on
+    /// more than one service: `telegram` or `mattermost`.
+    #[serde(default)]
+    pub home: Option<Service>,
     /// The tool groups this user's agent has: any of `memory`, `schedule`
     /// and `web`. Without it the user gets `memory` and `schedule`, plus
     /// `web` when `[web_search]` is configured.
@@ -208,6 +233,13 @@ impl Config {
                 bail!("heartbeat.every_minutes must be at least 5");
             }
             heartbeat.active_hours()?;
+        }
+        if let Some(mattermost) = &self.mattermost {
+            let url = reqwest::Url::parse(&mattermost.url)
+                .with_context(|| format!("mattermost.url {:?} is not a URL", mattermost.url))?;
+            if !matches!(url.scheme(), "https" | "http") {
+                bail!("mattermost.url must start with https://");
+            }
         }
         if let Some(search) = &self.web_search {
             match search.backend.as_str() {
@@ -256,10 +288,26 @@ schedule and web{}",
             if !names.insert(user.name.as_str()) {
                 bail!("user {:?} is listed twice", user.name);
             }
-            if let Some(id) = user.telegram_id
-                && !accounts.insert(id)
-            {
-                bail!("Telegram account {id} belongs to more than one user");
+            if let Some(username) = &user.mattermost {
+                validate_mattermost_username(username)?;
+            }
+            for (service, account) in user.accounts() {
+                if !accounts.insert((service, account.clone())) {
+                    bail!("{service} account {account} belongs to more than one user");
+                }
+            }
+            match user.home {
+                Some(home) if user.account(home).is_none() => bail!(
+                    "user {:?} has home = \"{}\" but no {home} account",
+                    user.name,
+                    home.to_string().to_lowercase()
+                ),
+                None if user.accounts().len() > 1 => bail!(
+                    "user {:?} has accounts on more than one service, so needs `home` to say \
+which one heartbeats and scheduled tasks go to",
+                    user.name
+                ),
+                _ => {}
             }
         }
         Ok(())
@@ -358,21 +406,42 @@ impl User {
     pub fn account(&self, service: Service) -> Option<String> {
         match service {
             Service::Telegram => self.telegram_id.map(|id| id.to_string()),
+            Service::Mattermost => self.mattermost.clone(),
         }
     }
 
     /// Every account the user has, by service.
     pub fn accounts(&self) -> Vec<(Service, String)> {
-        [Service::Telegram]
+        Service::ALL
             .into_iter()
             .filter_map(|service| Some((service, self.account(service)?)))
             .collect()
     }
 
-    /// Where heartbeats and scheduled tasks reach the user.
+    /// Where heartbeats and scheduled tasks reach the user: their `home`
+    /// service, or their only account.
     pub fn home(&self) -> Option<(Service, String)> {
-        self.accounts().into_iter().next()
+        match self.home {
+            Some(service) => Some((service, self.account(service)?)),
+            None => self.accounts().into_iter().next(),
+        }
     }
+}
+
+/// Mattermost usernames are lower case; the `@` is not part of one.
+fn validate_mattermost_username(username: &str) -> Result<()> {
+    if let Some(bare) = username.strip_prefix('@') {
+        bail!("Mattermost username {username:?} should be written without the @: {bare:?}");
+    }
+    let valid = !username.is_empty()
+        && username.len() <= 64
+        && username
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "._-".contains(c));
+    if !valid {
+        bail!("Mattermost username {username:?} must be lower-case letters, digits, ., _ and -");
+    }
+    Ok(())
 }
 
 /// A user name becomes a directory name and part of a session name.
@@ -582,6 +651,75 @@ provider = \"p\"\nmodel = \"m\"\nbase_url = \"u\"\n[[users]]\nname = \"rich\"\n{
             let error = with_users(users).unwrap_err();
             assert!(format!("{error:#}").contains(message), "{users}: {error:#}");
         }
+    }
+
+    #[test]
+    fn a_user_can_have_an_account_on_each_service_and_a_home() {
+        let config: Config = toml::from_str(
+            "workspace = \"/w\"\nstate_directory = \"/s\"\n\
+[model]\nprovider = \"p\"\nmodel = \"m\"\nbase_url = \"u\"\n\
+[mattermost]\nurl = \"https://chat.example\"\ntoken_env = \"T\"\n\
+[[users]]\nname = \"rich\"\ntelegram_id = 7\nmattermost = \"rich.d\"\nhome = \"mattermost\"\n\
+[[users]]\nname = \"pat\"\nmattermost = \"pat\"\n",
+        )
+        .unwrap();
+        config.validate().unwrap();
+        let rich = config.user_for(Service::Mattermost, "rich.d").unwrap();
+        assert_eq!(rich.name, "rich");
+        assert_eq!(
+            config.user_for(Service::Telegram, "7").unwrap().name,
+            "rich"
+        );
+        // An account on one service is not one on another.
+        assert!(config.user_for(Service::Telegram, "rich.d").is_none());
+        assert!(config.user_for(Service::Mattermost, "7").is_none());
+        assert_eq!(
+            rich.home(),
+            Some((Service::Mattermost, "rich.d".to_owned()))
+        );
+        assert_eq!(
+            config.user("pat").unwrap().home(),
+            Some((Service::Mattermost, "pat".to_owned()))
+        );
+
+        for (users, message) in [
+            (
+                "[[users]]\nname = \"a\"\ntelegram_id = 1\nmattermost = \"a\"\n",
+                "needs `home`",
+            ),
+            (
+                "[[users]]\nname = \"a\"\ntelegram_id = 1\nhome = \"mattermost\"\n",
+                "no Mattermost account",
+            ),
+            (
+                "[[users]]\nname = \"a\"\nmattermost = \"@a\"\n",
+                "without the @",
+            ),
+            (
+                "[[users]]\nname = \"a\"\nmattermost = \"Alice\"\n",
+                "lower-case",
+            ),
+            (
+                "[[users]]\nname = \"a\"\nmattermost = \"x\"\n[[users]]\nname = \"b\"\nmattermost = \"x\"\n",
+                "Mattermost account x belongs to more than one user",
+            ),
+            (
+                "[mattermost]\nurl = \"chat.example\"\ntoken_env = \"T\"\n",
+                "not a URL",
+            ),
+            (
+                "[mattermost]\nurl = \"ftp://chat.example\"\ntoken_env = \"T\"\n",
+                "https://",
+            ),
+        ] {
+            let error = with_users(users).unwrap_err();
+            assert!(format!("{error:#}").contains(message), "{users}: {error:#}");
+        }
+        // The same id on two services is two accounts.
+        with_users(
+            "[[users]]\nname = \"a\"\ntelegram_id = 5\n[[users]]\nname = \"b\"\nmattermost = \"5\"\n",
+        )
+        .unwrap();
     }
 
     #[test]

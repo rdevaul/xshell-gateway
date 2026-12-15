@@ -17,10 +17,12 @@ pub mod cron;
 pub mod directory;
 pub mod gateway;
 pub mod heartbeat;
+pub mod mattermost;
 pub mod memory;
 pub mod schedule;
 pub mod scheduler;
 pub mod telegram;
+pub mod tls;
 pub mod web;
 pub mod workspace;
 

@@ -158,18 +158,23 @@ fn upgrade_from(fixture: &str) {
             anthropic: Default::default(),
         },
         telegram: None,
+        mattermost: None,
         web_search: None,
         heartbeat: None,
         users: vec![
             User {
                 name: "alice".into(),
                 telegram_id: Some(ALICE),
+                mattermost: None,
+                home: None,
                 tools: None,
                 shell: Some(Shell::Unrestricted),
             },
             User {
                 name: "bob".into(),
                 telegram_id: Some(BOB),
+                mattermost: None,
+                home: None,
                 tools: Some(vec!["memory".into()]),
                 shell: None,
             },
