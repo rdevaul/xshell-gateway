@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::thread;
 use xshell_gateway::config::Config;
 use xshell_gateway::directory::Directory;
-use xshell_gateway::gateway::Gateway;
+use xshell_gateway::gateway::{Gateway, Transport};
 use xshell_gateway::schedule::ScheduleStore;
 use xshell_gateway::telegram::Telegram;
 
@@ -59,15 +59,14 @@ fn run(config: Config) -> Result<()> {
     let daemon = xshell_gateway::daemon(&config, Arc::clone(&directory), Arc::clone(&store))?;
     // Read the token before anything starts, so a missing one stops the
     // process instead of leaving a daemon nobody can talk to.
-    let telegram = match &config.telegram {
-        Some(telegram) => Some(Telegram::from_env(&telegram.token_env)?),
-        None => {
-            eprintln!("sybild: no [telegram] section; running the session daemon only");
-            None
-        }
-    };
-    if let Some(telegram) = telegram {
-        let gateway = Gateway::new(Arc::clone(&config), directory, store, Arc::new(telegram));
+    let mut transports: Vec<Arc<dyn Transport>> = Vec::new();
+    if let Some(telegram) = &config.telegram {
+        transports.push(Arc::new(Telegram::from_env(&telegram.token_env)?));
+    }
+    if transports.is_empty() {
+        eprintln!("sybild: no chat service is configured; running the session daemon only");
+    } else {
+        let gateway = Gateway::new(Arc::clone(&config), directory, store, transports)?;
         // The gateway is a thread of the daemon's own process, which is
         // what lets it connect: the daemon refuses its child processes.
         thread::Builder::new()
@@ -127,9 +126,14 @@ fn check(config: &Config) -> Result<()> {
     }
     println!("users: {}", config.users.len());
     for user in &config.users {
-        let account = match user.telegram_id {
-            Some(id) => format!("Telegram {id}"),
-            None => "no chat account".to_owned(),
+        let accounts: Vec<String> = user
+            .accounts()
+            .into_iter()
+            .map(|(service, account)| format!("{service} {account}"))
+            .collect();
+        let account = match accounts.is_empty() {
+            true => "no chat account".to_owned(),
+            false => accounts.join(", "),
         };
         println!(
             "  {} ({account}): {}{}",

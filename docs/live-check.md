@@ -163,8 +163,10 @@ write a fixture from the commit before the change:
 scripts/make-state-fixture.sh 26d9995 v0.1-xshell-e07d8c5
 ```
 
-The script builds that commit in a temporary worktree with this checkout's
-`tests/write_state_fixture.rs` copied in. Absolute paths in the output become
+The script builds that commit in a temporary worktree, with its own
+`tests/write_state_fixture.rs`, or the first version of that file for a
+commit older than it. A change to the gateway's interfaces updates the
+writer with them, so each version builds against its own commit. Absolute paths in the output become
 `@ROOT@`, and the machine's user and host names are replaced. The daemon
 takes over the process's signal handling, so each fixture needs its own test
 file: copy `tests/upgrade.rs` and change `FIXTURE`.

@@ -1,7 +1,7 @@
 //! The clock: decides when each user's heartbeat and scheduled tasks run,
 //! and queues them with the user's other work.
 
-use crate::gateway::{Dispatcher, Job, Transport};
+use crate::gateway::{Dispatcher, Job};
 use crate::heartbeat::ActiveHours;
 use crate::schedule::{ScheduleStore, local_now};
 use chrono::{Duration, NaiveDateTime};
@@ -93,7 +93,7 @@ impl Schedule {
 }
 
 /// Check the clock until the process ends.
-pub async fn run<T: Transport>(dispatcher: Arc<Dispatcher<T>>, store: Arc<ScheduleStore>) {
+pub async fn run(dispatcher: Arc<Dispatcher>, store: Arc<ScheduleStore>) {
     let mut schedule = Schedule::new(dispatcher.config(), local_now());
     loop {
         tokio::time::sleep(TICK).await;

@@ -1,5 +1,6 @@
 //! The gateway's configuration file.
 
+use crate::gateway::Service;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::collections::HashSet;
@@ -343,10 +344,34 @@ so that the session daemon runs their commands without asking",
         self.users.iter().find(|user| user.name == name)
     }
 
-    pub fn user_for_telegram(&self, account: i64) -> Option<&User> {
+    /// The user whose account on `service` is `account`.
+    pub fn user_for(&self, service: Service, account: &str) -> Option<&User> {
         self.users
             .iter()
-            .find(|user| user.telegram_id == Some(account))
+            .find(|user| user.account(service).as_deref() == Some(account))
+    }
+}
+
+impl User {
+    /// The user's account on `service`, as that service's transport names
+    /// a message's sender: for Telegram, the numeric id in decimal.
+    pub fn account(&self, service: Service) -> Option<String> {
+        match service {
+            Service::Telegram => self.telegram_id.map(|id| id.to_string()),
+        }
+    }
+
+    /// Every account the user has, by service.
+    pub fn accounts(&self) -> Vec<(Service, String)> {
+        [Service::Telegram]
+            .into_iter()
+            .filter_map(|service| Some((service, self.account(service)?)))
+            .collect()
+    }
+
+    /// Where heartbeats and scheduled tasks reach the user.
+    pub fn home(&self) -> Option<(Service, String)> {
+        self.accounts().into_iter().next()
     }
 }
 
@@ -376,8 +401,13 @@ mod tests {
         let config: Config = toml::from_str(EXAMPLE).unwrap();
         config.validate().unwrap();
         assert_eq!(config.users.len(), 2);
-        assert_eq!(config.user_for_telegram(111111111).unwrap().name, "alice");
-        assert!(config.user_for_telegram(1).is_none());
+        let alice = config.user_for(Service::Telegram, "111111111").unwrap();
+        assert_eq!(alice.name, "alice");
+        assert_eq!(
+            alice.home(),
+            Some((Service::Telegram, "111111111".to_owned()))
+        );
+        assert!(config.user_for(Service::Telegram, "1").is_none());
         assert_eq!(config.socket(), config.state_directory.join("xshelld.sock"));
         assert!(!config.model.binding().vision);
         let heartbeat = config.heartbeat.as_ref().unwrap();

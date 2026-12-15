@@ -21,7 +21,7 @@ use std::thread;
 use std::time::Duration;
 use xshell_gateway::config::Config;
 use xshell_gateway::directory::Directory;
-use xshell_gateway::gateway::{Gateway, Inbound, Transport};
+use xshell_gateway::gateway::{Gateway, Inbound, Service, Transport};
 use xshell_gateway::schedule::ScheduleStore;
 
 const ALICE: i64 = 1001;
@@ -34,6 +34,10 @@ struct FakeChat {
 
 #[async_trait]
 impl Transport for FakeChat {
+    fn service(&self) -> Service {
+        Service::Telegram
+    }
+
     async fn receive(&self) -> anyhow::Result<Vec<Inbound>> {
         match self.inbound.lock().await.recv().await {
             Some(message) => Ok(vec![message]),
@@ -41,7 +45,8 @@ impl Transport for FakeChat {
         }
     }
 
-    async fn send(&self, chat: i64, text: &str) -> anyhow::Result<()> {
+    async fn send(&self, chat: &str, text: &str) -> anyhow::Result<()> {
+        let chat = chat.parse().unwrap();
         let _ = self.sent.lock().unwrap().send((chat, text.to_owned()));
         Ok(())
     }
@@ -197,7 +202,13 @@ tools = ["memory"]
         inbound: tokio::sync::Mutex::new(inbound),
         sent: Mutex::new(sent),
     });
-    let gateway = Gateway::new(Arc::clone(&config), directory, store, chat);
+    let gateway = Gateway::new(
+        Arc::clone(&config),
+        directory,
+        store,
+        [chat as Arc<dyn Transport>],
+    )
+    .unwrap();
     thread::spawn(move || {
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -208,8 +219,9 @@ tools = ["memory"]
     let ask = |sender: i64, text: &str| {
         to_gateway
             .send(Inbound {
-                sender,
-                chat: sender,
+                service: Service::Telegram,
+                sender: sender.to_string(),
+                chat: sender.to_string(),
                 text: text.into(),
             })
             .unwrap();

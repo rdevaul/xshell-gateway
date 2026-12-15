@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use xshell_gateway::config::{Config, Model, Shell, User};
 use xshell_gateway::directory::Directory;
-use xshell_gateway::gateway::{Gateway, Inbound, Job, Transport};
+use xshell_gateway::gateway::{Gateway, Inbound, Job, Service, Transport};
 use xshell_gateway::schedule::{ScheduleStore, Task, When};
 
 const ALICE: i64 = 1001;
@@ -285,6 +285,10 @@ struct FakeChat {
 
 #[async_trait]
 impl Transport for FakeChat {
+    fn service(&self) -> Service {
+        Service::Telegram
+    }
+
     async fn receive(&self) -> anyhow::Result<Vec<Inbound>> {
         match self.inbound.lock().await.recv().await {
             Some(message) => Ok(vec![message]),
@@ -292,7 +296,8 @@ impl Transport for FakeChat {
         }
     }
 
-    async fn send(&self, chat: i64, text: &str) -> anyhow::Result<()> {
+    async fn send(&self, chat: &str, text: &str) -> anyhow::Result<()> {
+        let chat = chat.parse().unwrap();
         let _ = self.sent.lock().unwrap().send((chat, text.to_owned()));
         Ok(())
     }
@@ -521,7 +526,13 @@ api_key_env = \"{key}\"\n",
         inbound: tokio::sync::Mutex::new(inbound),
         sent: Mutex::new(sent),
     });
-    let gateway = Gateway::new(Arc::clone(&config), directory, store, chat);
+    let gateway = Gateway::new(
+        Arc::clone(&config),
+        directory,
+        store,
+        [chat as Arc<dyn Transport>],
+    )
+    .unwrap();
     let dispatcher = gateway.dispatcher();
     thread::spawn(move || {
         tokio::runtime::Builder::new_multi_thread()
@@ -562,8 +573,9 @@ api_key_env = \"{key}\"\n",
         let started = Instant::now();
         to_gateway
             .send(Inbound {
-                sender,
-                chat: sender,
+                service: Service::Telegram,
+                sender: sender.to_string(),
+                chat: sender.to_string(),
                 text: message.into(),
             })
             .unwrap();
@@ -576,8 +588,9 @@ api_key_env = \"{key}\"\n",
     let started = Instant::now();
     to_gateway
         .send(Inbound {
-            sender: STRANGER,
-            chat: STRANGER,
+            service: Service::Telegram,
+            sender: STRANGER.to_string(),
+            chat: STRANGER.to_string(),
             text: "let me in".into(),
         })
         .unwrap();
@@ -665,7 +678,7 @@ api_key_env = \"{key}\"\n",
     // turns run; both outcomes are soft.
     let heartbeats_before = exchanges.lock().unwrap().len();
     let checklist = alice_memory.join("HEARTBEAT.md");
-    let idle = |dispatcher: &xshell_gateway::gateway::Dispatcher<FakeChat>| {
+    let idle = |dispatcher: &xshell_gateway::gateway::Dispatcher| {
         let started = Instant::now();
         while !dispatcher.is_idle("alice") && started.elapsed() < turn_timeout {
             thread::sleep(Duration::from_millis(200));

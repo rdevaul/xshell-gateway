@@ -4,9 +4,10 @@
 #
 #   scripts/make-state-fixture.sh COMMIT NAME
 #
-# builds COMMIT in a temporary worktree with this checkout's
-# tests/write_state_fixture.rs copied in, and writes the result to
-# tests/fixtures/state/NAME. Then add NAME to FIXTURES in tests/upgrade.rs.
+# builds COMMIT in a temporary worktree and writes the result to
+# tests/fixtures/state/NAME. The fixture writer, tests/write_state_fixture.rs,
+# is COMMIT's own; a commit older than the writer gets its first version.
+# Then add a test for NAME (see "Upgrades" in docs/live-check.md).
 set -euo pipefail
 
 if [[ $# -ne 2 ]]; then
@@ -25,7 +26,11 @@ fi
 worktree="$(mktemp -d)/gateway"
 git -C "$repository" worktree add --quiet --detach "$worktree" "$commit"
 trap 'git -C "$repository" worktree remove --force "$worktree"' EXIT
-cp "$repository/tests/write_state_fixture.rs" "$worktree/tests/"
+writer=tests/write_state_fixture.rs
+if ! git -C "$repository" cat-file -e "$commit:$writer" 2>/dev/null; then
+  first="$(git -C "$repository" log --diff-filter=A --format=%H -- "$writer" | tail -n 1)"
+  git -C "$repository" show "$first:$writer" >"$worktree/$writer"
+fi
 (
   cd "$worktree"
   SYBIL_FIXTURE_OUT="$output" CARGO_TARGET_DIR="$repository/target/fixture-build" \
