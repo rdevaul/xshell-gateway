@@ -13,7 +13,7 @@ use crate::schedule::{ScheduleStore, Task};
 use crate::workspace::Workspace;
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
@@ -29,6 +29,9 @@ use xshell_session::{
 
 /// How long a worker waits for the embedded daemon to accept connections.
 const DAEMON_READY_TIMEOUT: Duration = Duration::from_secs(30);
+/// How often a typing indicator is renewed while a turn runs; the services
+/// show one for about five seconds.
+const TYPING_EVERY: Duration = Duration::from_secs(4);
 /// How long one events request waits for something to happen.
 const EVENT_WAIT_MS: u64 = 1000;
 /// What a user is told when their turn fails. Details go to the log: a
@@ -36,23 +39,62 @@ const EVENT_WAIT_MS: u64 = 1000;
 const FAILED_REPLY: &str = "Sorry, something went wrong and I couldn't answer that.";
 const REFUSED_REPLY: &str = "Sorry, I'm not set up to talk with this account.";
 
+/// A chat service the gateway can run on. One process can run on several,
+/// each with its own [`Transport`]; a user can have an account on each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Service {
+    Telegram,
+    Mattermost,
+}
+
+impl Service {
+    pub const ALL: [Service; 2] = [Service::Telegram, Service::Mattermost];
+}
+
+impl std::fmt::Display for Service {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Service::Telegram => "Telegram",
+            Service::Mattermost => "Mattermost",
+        })
+    }
+}
+
 /// A message a person sent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Inbound {
-    /// The sender's account on the transport.
-    pub sender: i64,
-    /// Where the answer goes.
-    pub chat: i64,
+    /// The service it came from, which the answer goes back through.
+    pub service: Service,
+    /// The sender's account on that service, as the configuration names
+    /// it (see [`crate::config::User::account`]).
+    pub sender: String,
+    /// Where on that service the answer goes.
+    pub chat: String,
     pub text: String,
 }
 
 /// A chat service the gateway receives messages from and answers on.
 #[async_trait]
 pub trait Transport: Send + Sync + 'static {
+    fn service(&self) -> Service;
     /// Wait for the next messages. An empty list means none arrived yet.
     async fn receive(&self) -> Result<Vec<Inbound>>;
-    async fn send(&self, chat: i64, text: &str) -> Result<()>;
+    async fn send(&self, chat: &str, text: &str) -> Result<()>;
+    /// The chat that reaches `account` directly, for messages that answer
+    /// nothing: heartbeats and scheduled tasks. On Telegram, a private
+    /// chat's id is the account's.
+    async fn direct_chat(&self, account: &str) -> Result<String> {
+        Ok(account.to_owned())
+    }
+    /// Show that an answer is being written in `chat`, for a few seconds.
+    async fn typing(&self, _chat: &str) -> Result<()> {
+        Ok(())
+    }
 }
+
+/// The transports a gateway runs on, by service.
+type Transports = Arc<BTreeMap<Service, Arc<dyn Transport>>>;
 
 /// Work for one user's agent.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,40 +107,47 @@ pub enum Job {
     Scheduled(Task),
 }
 
-pub struct Gateway<T: Transport> {
-    dispatcher: Arc<Dispatcher<T>>,
+pub struct Gateway {
+    dispatcher: Arc<Dispatcher>,
     store: Arc<ScheduleStore>,
 }
 
-impl<T: Transport> Gateway<T> {
-    /// `store` must be the one the daemon's schedule tools write to.
+impl Gateway {
+    /// `store` must be the one the daemon's schedule tools write to. Each
+    /// transport is for a different service.
     pub fn new(
         config: Arc<Config>,
         directory: Arc<Directory>,
         store: Arc<ScheduleStore>,
-        transport: Arc<T>,
-    ) -> Self {
-        Self {
+        transports: impl IntoIterator<Item = Arc<dyn Transport>>,
+    ) -> Result<Self> {
+        let mut by_service = BTreeMap::new();
+        for transport in transports {
+            let service = transport.service();
+            if by_service.insert(service, transport).is_some() {
+                bail!("two transports for {service}");
+            }
+        }
+        Ok(Self {
             dispatcher: Arc::new(Dispatcher {
                 config,
                 directory,
-                transport,
+                transports: Arc::new(by_service),
                 runtime: OnceLock::new(),
                 workers: Mutex::new(HashMap::new()),
             }),
             store,
-        }
+        })
     }
 
     /// Where jobs are handed to users' workers; tests use it to run a
     /// heartbeat or a task without waiting for the clock.
-    pub fn dispatcher(&self) -> Arc<Dispatcher<T>> {
+    pub fn dispatcher(&self) -> Arc<Dispatcher> {
         Arc::clone(&self.dispatcher)
     }
 
     /// Run heartbeats and scheduled tasks on the clock, and receive and
-    /// route messages, until the process ends. A failed receive is logged
-    /// and retried after a pause.
+    /// route messages from every transport, until the process ends.
     pub async fn run(self) {
         // Workers answer on this runtime, whichever thread queues their job.
         let _ = self
@@ -109,51 +158,50 @@ impl<T: Transport> Gateway<T> {
             Arc::clone(&self.dispatcher),
             Arc::clone(&self.store),
         ));
-        let transport = Arc::clone(&self.dispatcher.transport);
-        loop {
-            match transport.receive().await {
-                Ok(messages) => {
-                    for message in messages {
-                        self.route(message).await;
-                    }
-                }
-                Err(error) => {
-                    eprintln!("gateway: cannot receive messages: {error:#}");
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                }
+        let receivers: Vec<_> = self
+            .dispatcher
+            .transports
+            .values()
+            .map(|transport| {
+                tokio::spawn(receive(Arc::clone(&self.dispatcher), Arc::clone(transport)))
+            })
+            .collect();
+        for receiver in receivers {
+            // A receiver only ends if it panicked; the others carry on.
+            if let Err(error) = receiver.await {
+                eprintln!("gateway: a transport stopped: {error}");
             }
         }
+        std::future::pending::<()>().await;
     }
+}
 
-    async fn route(&self, message: Inbound) {
-        let config = &self.dispatcher.config;
-        let Some(user) = config.user_for_telegram(message.sender) else {
-            eprintln!(
-                "gateway: refused a message from unknown account {}",
-                message.sender
-            );
-            let sent = self
-                .dispatcher
-                .transport
-                .send(message.chat, REFUSED_REPLY)
-                .await;
-            if let Err(error) = sent {
-                eprintln!(
-                    "gateway: cannot answer account {}: {error:#}",
-                    message.sender
-                );
+/// Receive and route `transport`'s messages until the process ends. A
+/// failed receive is logged and retried after a pause.
+async fn receive(dispatcher: Arc<Dispatcher>, transport: Arc<dyn Transport>) {
+    loop {
+        match transport.receive().await {
+            Ok(messages) => {
+                for message in messages {
+                    dispatcher.route(&*transport, message).await;
+                }
             }
-            return;
-        };
-        self.dispatcher.enqueue(&user.name, Job::Chat(message));
+            Err(error) => {
+                eprintln!(
+                    "gateway: cannot receive {} messages: {error:#}",
+                    transport.service()
+                );
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        }
     }
 }
 
 /// Hands jobs to each user's worker, starting workers as needed.
-pub struct Dispatcher<T: Transport> {
+pub struct Dispatcher {
     config: Arc<Config>,
     directory: Arc<Directory>,
-    transport: Arc<T>,
+    transports: Transports,
     /// The gateway's async runtime, set when it starts running.
     runtime: OnceLock<tokio::runtime::Handle>,
     workers: Mutex<HashMap<String, WorkerHandle>>,
@@ -165,9 +213,27 @@ struct WorkerHandle {
     pending: Arc<AtomicUsize>,
 }
 
-impl<T: Transport> Dispatcher<T> {
+impl Dispatcher {
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    /// Queue `message` for the user whose account sent it, or refuse it.
+    async fn route(&self, transport: &dyn Transport, message: Inbound) {
+        let Some(user) = self.config.user_for(message.service, &message.sender) else {
+            eprintln!(
+                "gateway: refused a message from unknown {} account {}",
+                message.service, message.sender
+            );
+            if let Err(error) = transport.send(&message.chat, REFUSED_REPLY).await {
+                eprintln!(
+                    "gateway: cannot answer {} account {}: {error:#}",
+                    message.service, message.sender
+                );
+            }
+            return;
+        };
+        self.enqueue(&user.name, Job::Chat(message));
     }
 
     /// Queue `job` for `user`. Jobs for one user run in the order queued.
@@ -187,7 +253,7 @@ impl<T: Transport> Dispatcher<T> {
                 user: user.to_owned(),
                 config: Arc::clone(&self.config),
                 directory: Arc::clone(&self.directory),
-                transport: Arc::clone(&self.transport),
+                transports: Arc::clone(&self.transports),
                 runtime: runtime.clone(),
                 pending: Arc::clone(&pending),
                 session: None,
@@ -216,11 +282,11 @@ impl<T: Transport> Dispatcher<T> {
 }
 
 /// One user's connection to the daemon and their session on it.
-struct Worker<T: Transport> {
+struct Worker {
     user: String,
     config: Arc<Config>,
     directory: Arc<Directory>,
-    transport: Arc<T>,
+    transports: Transports,
     runtime: tokio::runtime::Handle,
     pending: Arc<AtomicUsize>,
     session: Option<Session>,
@@ -233,6 +299,14 @@ struct Session {
     after: u64,
 }
 
+/// Where an answer goes.
+enum Destination {
+    /// The chat a message came from.
+    Chat(Service, String),
+    /// A user's own direct chat with the assistant, for this account.
+    Home(Service, String),
+}
+
 /// How a turn ended, when the daemon could be reached.
 enum Outcome {
     Answer(String),
@@ -240,37 +314,64 @@ enum Outcome {
     Failed,
 }
 
-impl<T: Transport> Worker<T> {
+impl Worker {
     fn run(mut self, jobs: mpsc::Receiver<Job>) {
         for job in jobs {
-            if let Some((chat, text)) = self.handle(job) {
-                let sent = self.runtime.block_on(self.transport.send(chat, &text));
-                if let Err(error) = sent {
-                    eprintln!("gateway: cannot send to {}: {error:#}", self.user);
-                }
+            if let Some((to, text)) = self.handle(job)
+                && let Err(error) = self.runtime.block_on(self.send(to, &text))
+            {
+                eprintln!("gateway: cannot send to {}: {error:#}", self.user);
             }
             self.pending.fetch_sub(1, Ordering::AcqRel);
         }
     }
 
+    async fn send(&self, to: Destination, text: &str) -> Result<()> {
+        let (service, chat) = match to {
+            Destination::Chat(service, chat) => (service, chat),
+            Destination::Home(service, account) => {
+                let transport = self.transport(service)?;
+                (service, transport.direct_chat(&account).await?)
+            }
+        };
+        self.transport(service)?.send(&chat, text).await
+    }
+
+    fn transport(&self, service: Service) -> Result<&Arc<dyn Transport>> {
+        self.transports
+            .get(&service)
+            .with_context(|| format!("{service} is not configured"))
+    }
+
     /// Run `job` and return what to send, and where, if anything.
-    fn handle(&mut self, job: Job) -> Option<(i64, String)> {
+    fn handle(&mut self, job: Job) -> Option<(Destination, String)> {
         // Heartbeats and tasks have no incoming chat to answer; they go to
-        // the user's own private chat, whose id is their account's.
-        let own_chat = self
-            .config
-            .user(&self.user)
-            .and_then(|user| user.telegram_id);
+        // the user's own direct chat on their home service.
+        let home = || {
+            let home = self.config.user(&self.user).and_then(|user| user.home());
+            if home.is_none() {
+                eprintln!(
+                    "gateway: {} has no chat account to send a heartbeat or task to",
+                    self.user
+                );
+            }
+            home.map(|(service, account)| Destination::Home(service, account))
+        };
         match job {
             Job::Chat(message) => {
-                let reply = match self.turn(&message.text) {
+                let typing = self.typing(message.service, &message.chat);
+                let outcome = self.turn(&message.text);
+                if let Some(typing) = typing {
+                    typing.abort();
+                }
+                let reply = match outcome {
                     Outcome::Answer(answer) => answer,
                     Outcome::Failed => FAILED_REPLY.to_owned(),
                 };
-                Some((message.chat, reply))
+                Some((Destination::Chat(message.service, message.chat), reply))
             }
             Job::Heartbeat => {
-                let chat = own_chat?;
+                let chat = home()?;
                 let workspace = Workspace::new(self.config.workspace.clone());
                 let prompt = match crate::heartbeat::prompt(&workspace, &self.user) {
                     Ok(prompt) => prompt?,
@@ -288,7 +389,7 @@ impl<T: Transport> Worker<T> {
                 }
             }
             Job::Scheduled(task) => {
-                let chat = own_chat?;
+                let chat = home()?;
                 let prompt = format!(
                     "[Scheduled task {}, which you set up for {} on {}. This is not a new \
 message from them; your answer will be sent to them.]\n\n{}",
@@ -304,6 +405,19 @@ message from them; your answer will be sent to them.]\n\n{}",
                 Some((chat, reply))
             }
         }
+    }
+
+    /// Keep a typing indicator up in `chat` until the task is aborted.
+    fn typing(&self, service: Service, chat: &str) -> Option<tokio::task::JoinHandle<()>> {
+        let transport = Arc::clone(self.transports.get(&service)?);
+        let chat = chat.to_owned();
+        Some(self.runtime.spawn(async move {
+            loop {
+                // Only a nicety: a failure is not worth a log line each time.
+                let _ = transport.typing(&chat).await;
+                tokio::time::sleep(TYPING_EVERY).await;
+            }
+        }))
     }
 
     /// Run one turn for `text`. A failure to reach the daemon is logged and

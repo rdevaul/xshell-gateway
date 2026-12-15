@@ -7,7 +7,7 @@
 //! The bot token is part of every request URL, so errors are reported
 //! without their URL.
 
-use crate::gateway::{Inbound, Transport, chunks};
+use crate::gateway::{Inbound, Service, Transport, chunks};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -87,6 +87,10 @@ impl Telegram {
 
 #[async_trait]
 impl Transport for Telegram {
+    fn service(&self) -> Service {
+        Service::Telegram
+    }
+
     async fn receive(&self) -> Result<Vec<Inbound>> {
         let updates: Vec<Update> = self
             .call(
@@ -110,12 +114,25 @@ impl Transport for Telegram {
         Ok(messages)
     }
 
-    async fn send(&self, chat: i64, text: &str) -> Result<()> {
+    async fn send(&self, chat: &str, text: &str) -> Result<()> {
+        let chat: i64 = chat
+            .parse()
+            .with_context(|| format!("{chat:?} is not a Telegram chat id"))?;
         for piece in chunks(text, MAX_MESSAGE_CHARS)? {
             let _sent: serde_json::Value = self
                 .call("sendMessage", json!({"chat_id": chat, "text": piece}))
                 .await?;
         }
+        Ok(())
+    }
+
+    async fn typing(&self, chat: &str) -> Result<()> {
+        let _sent: bool = self
+            .call(
+                "sendChatAction",
+                json!({"chat_id": chat.parse::<i64>()?, "action": "typing"}),
+            )
+            .await?;
         Ok(())
     }
 }
@@ -160,8 +177,9 @@ impl Message {
             return None;
         }
         Some(Inbound {
-            sender: self.from?.id,
-            chat: self.chat.id,
+            service: Service::Telegram,
+            sender: self.from?.id.to_string(),
+            chat: self.chat.id.to_string(),
             text: self.text.filter(|text| !text.trim().is_empty())?,
         })
     }
@@ -197,8 +215,9 @@ mod tests {
         assert_eq!(
             messages,
             [Inbound {
-                sender: 42,
-                chat: 42,
+                service: Service::Telegram,
+                sender: "42".into(),
+                chat: "42".into(),
                 text: "hello".into()
             }]
         );

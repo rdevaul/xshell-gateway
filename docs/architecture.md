@@ -22,10 +22,15 @@ and a single process means one thing to start, stop and supervise.
 
 ## A message, step by step
 
-1. `Telegram::receive` long-polls the Bot API and returns text messages from
-   private chats.
-2. `Gateway::route` looks the sender's account up in the configuration. An
-   unknown account gets a refusal and nothing else happens.
+1. Each transport receives on its own task: `Telegram::receive` long-polls
+   the Bot API for text messages from private chats, and
+   `Mattermost::receive` reads posts in direct channels from the WebSocket
+   API. A message says which service it came from, the sender's account
+   there, and the chat to answer in.
+2. `Dispatcher::route` looks the sender's account on that service up in the
+   configuration. An unknown account gets a refusal and nothing else
+   happens. A Telegram id and a Mattermost username are different accounts
+   even when they are spelled the same.
 3. The message goes to that user's worker thread. A worker owns one
    connection to the daemon and handles one message at a time, so a user's
    turns never overlap. Different users' workers run at the same time.
@@ -37,8 +42,10 @@ and a single process means one thing to start, stop and supervise.
 5. The worker submits the message as an agent turn.
 6. The daemon calls `WorkspaceContext` for the turn's system prompt, then
    runs the turn. Memory tool calls go to `MemoryProvider`.
-7. The worker reads the turn's events, keeps the model's final answer, and
-   sends it to the chat in pieces of at most 4096 characters.
+7. While the turn runs, the worker keeps a typing indicator up in the chat.
+   It reads the turn's events, keeps the model's final answer, and sends it
+   back through the service the message came from, in pieces that service
+   accepts (4096 characters on Telegram, 16383 on Mattermost).
 
 ## Heartbeats and scheduled tasks
 
@@ -66,8 +73,9 @@ conversation: use memory and the schedule. A task's prompt was written by
 the agent, so the turn that runs it is labelled as a scheduled task and not
 as a message from the user.
 
-Answers go to the user's private chat with the bot, whose id is the same as
-their Telegram account id. A heartbeat's answer is dropped when it is
+Answers go to the user's direct chat with the bot on their home service:
+`home`, or their only account. On Telegram that chat's id is the account's;
+on Mattermost the transport opens the direct channel. A heartbeat's answer is dropped when it is
 `HEARTBEAT_OK`, alone or with a short note.
 
 A session's tool list is fixed when the daemon creates it. When a build adds

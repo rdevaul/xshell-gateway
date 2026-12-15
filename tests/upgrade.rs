@@ -17,7 +17,7 @@ use std::time::Duration;
 use tempfile::TempDir;
 use xshell_gateway::config::{Config, Model, Shell, User};
 use xshell_gateway::directory::Directory;
-use xshell_gateway::gateway::{Gateway, Inbound, Transport};
+use xshell_gateway::gateway::{Gateway, Inbound, Service, Transport};
 use xshell_gateway::schedule::{ScheduleStore, When};
 use xshell_session::SessionClient;
 
@@ -36,6 +36,10 @@ struct FakeChat {
 
 #[async_trait]
 impl Transport for FakeChat {
+    fn service(&self) -> Service {
+        Service::Telegram
+    }
+
     async fn receive(&self) -> anyhow::Result<Vec<Inbound>> {
         match self.inbound.lock().await.recv().await {
             Some(message) => Ok(vec![message]),
@@ -43,7 +47,8 @@ impl Transport for FakeChat {
         }
     }
 
-    async fn send(&self, chat: i64, text: &str) -> anyhow::Result<()> {
+    async fn send(&self, chat: &str, text: &str) -> anyhow::Result<()> {
+        let chat = chat.parse().unwrap();
         let _ = self.sent.lock().unwrap().send((chat, text.to_owned()));
         Ok(())
     }
@@ -153,18 +158,23 @@ fn upgrade_from(fixture: &str) {
             anthropic: Default::default(),
         },
         telegram: None,
+        mattermost: None,
         web_search: None,
         heartbeat: None,
         users: vec![
             User {
                 name: "alice".into(),
                 telegram_id: Some(ALICE),
+                mattermost: None,
+                home: None,
                 tools: None,
                 shell: Some(Shell::Unrestricted),
             },
             User {
                 name: "bob".into(),
                 telegram_id: Some(BOB),
+                mattermost: None,
+                home: None,
                 tools: Some(vec!["memory".into()]),
                 shell: None,
             },
@@ -186,7 +196,13 @@ fn upgrade_from(fixture: &str) {
         inbound: tokio::sync::Mutex::new(inbound),
         sent: Mutex::new(sent),
     });
-    let gateway = Gateway::new(Arc::clone(&config), directory, store, chat);
+    let gateway = Gateway::new(
+        Arc::clone(&config),
+        directory,
+        store,
+        [chat as Arc<dyn Transport>],
+    )
+    .unwrap();
     thread::spawn(move || {
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -197,8 +213,9 @@ fn upgrade_from(fixture: &str) {
     let ask = |sender: i64, text: &str| {
         to_gateway
             .send(Inbound {
-                sender,
-                chat: sender,
+                service: Service::Telegram,
+                sender: sender.to_string(),
+                chat: sender.to_string(),
                 text: text.into(),
             })
             .unwrap();
