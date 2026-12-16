@@ -6,7 +6,7 @@ use serde::Deserialize;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use xshell_core::AnthropicSettings;
-use xshell_session::ModelBinding;
+use xshell_session::{ModelBinding, SubagentBindings};
 
 /// Everything the gateway reads from its configuration file.
 #[derive(Debug, Clone, Deserialize)]
@@ -63,11 +63,16 @@ pub struct WebSearch {
 }
 
 /// The tool groups a user can be given, and the tools in each.
-pub const TOOL_GROUPS: [(&str, &[&str]); 3] = [
+pub const TOOL_GROUPS: [(&str, &[&str]); 4] = [
     ("memory", &crate::memory::TOOL_NAMES),
     ("schedule", &crate::schedule::TOOL_NAMES),
     ("web", &crate::web::TOOL_NAMES),
+    // xshell's own delegation tool; see `Model::subagent_model`.
+    ("subagents", &[DELEGATE_TOOL]),
 ];
+
+/// xshell's tool for handing a task to a subagent.
+const DELEGATE_TOOL: &str = "delegate_task";
 
 /// xshell's own shell tool, given by a user's `shell` setting.
 const SHELL_TOOL: &str = "run_shell";
@@ -132,6 +137,16 @@ pub struct Model {
     /// anything. It must be on the list of every user who has this one.
     #[serde(default)]
     pub fallback: Option<String>,
+    /// The model, another `[models.NAME]`, that subagents run on when this
+    /// one hands a task off with `delegate_task`. Without it they run on
+    /// this model.
+    #[serde(default)]
+    pub subagent_model: Option<String>,
+    /// The model for subagents handed this one's tools (`"tools":
+    /// "inherit"`), which can act rather than only read. Without it they
+    /// run on `subagent_model`.
+    #[serde(default)]
+    pub tool_model: Option<String>,
 }
 
 impl Model {
@@ -153,6 +168,13 @@ impl Model {
         Ok(())
     }
 
+    /// Whether this model names models for its subagents.
+    pub fn has_subagent_models(&self) -> bool {
+        self.subagent_model.is_some() || self.tool_model.is_some()
+    }
+
+    /// The binding for this model alone, without its subagent models; see
+    /// [`Config::binding`].
     pub fn binding(&self) -> ModelBinding {
         ModelBinding {
             profile_name: self.profile_name.clone(),
@@ -169,6 +191,7 @@ impl Model {
             // A credential command is named by the daemon's own profile,
             // never by the gateway.
             api_key_command: false,
+            subagents: None,
         }
     }
 }
@@ -285,7 +308,7 @@ impl Config {
                 if !TOOL_GROUPS.iter().any(|(name, _)| name == group) {
                     bail!(
                         "user {:?} has unknown tool group {group:?}; the groups are memory, \
-schedule and web{}",
+schedule, web and subagents{}",
                         user.name,
                         if group == "shell" {
                             " (shell access is the separate `shell` setting)"
@@ -365,6 +388,33 @@ get, the first being where they start"
                 }
             }
         }
+        let sections = self
+            .model
+            .iter()
+            .map(|model| ("[model]".to_owned(), model))
+            .chain(
+                self.models
+                    .iter()
+                    .map(|(name, model)| (format!("[models.{name}]"), model)),
+            );
+        for (section, model) in sections {
+            for (key, role) in [
+                ("subagent_model", &model.subagent_model),
+                ("tool_model", &model.tool_model),
+            ] {
+                if let Some(role) = role
+                    && self.model_named(role).is_none()
+                {
+                    bail!(
+                        "{section} has {key} = {role:?}, which is not a model{}",
+                        match self.model {
+                            Some(_) => "; name subagent models in [models.NAME] sections",
+                            None => "",
+                        }
+                    );
+                }
+            }
+        }
         if self
             .model
             .as_ref()
@@ -406,6 +456,26 @@ get, the first being where they start"
         Ok(())
     }
 
+    /// The binding for the model called `name`, with the models it names
+    /// for its subagents. Those go as bindings of their own: a subagent
+    /// does not delegate, so their own subagent models do not apply.
+    pub fn binding(&self, name: &str) -> Option<ModelBinding> {
+        let model = self.model_named(name)?;
+        let mut binding = model.binding();
+        let role = |name: &Option<String>| {
+            name.as_deref()
+                .and_then(|name| self.model_named(name))
+                .map(Model::binding)
+        };
+        if model.has_subagent_models() {
+            binding.subagents = Some(Box::new(SubagentBindings {
+                default: role(&model.subagent_model),
+                inherit: role(&model.tool_model),
+            }));
+        }
+        Some(binding)
+    }
+
     /// The model called `name`.
     pub fn model_named(&self, name: &str) -> Option<&Model> {
         match &self.model {
@@ -445,6 +515,13 @@ get, the first being where they start"
                 None => match *group {
                     "memory" | "schedule" => true,
                     "web" => self.web_search.is_some(),
+                    // Offered when one of the user's models names models
+                    // for subagents. The tools are fixed when the session
+                    // is created, so not only while on such a model.
+                    "subagents" => self.models_for(user).iter().any(|name| {
+                        self.model_named(name)
+                            .is_some_and(Model::has_subagent_models)
+                    }),
                     _ => false,
                 },
             })
@@ -959,6 +1036,15 @@ provider = \"p\"\nmodel = \"m\"\nbase_url = \"u\"\n[[users]]\nname = \"rich\"\n{
                 ),
                 "[models.a.anthropic] applies only",
             ),
+            (
+                model("a", "subagent_model = \"z\"\n"),
+                "[models.a] has subagent_model = \"z\", which is not a model",
+            ),
+            (
+                "[model]\nprovider = \"p\"\nmodel = \"m\"\nbase_url = \"u\"\ntool_model = \"b\"\n"
+                    .to_owned(),
+                "name subagent models in [models.NAME] sections",
+            ),
         ] {
             let error = check(source.clone()).unwrap_err();
             assert!(
@@ -966,6 +1052,44 @@ provider = \"p\"\nmodel = \"m\"\nbase_url = \"u\"\n[[users]]\nname = \"rich\"\n{
                 "{source}: {error:#}"
             );
         }
+    }
+
+    #[test]
+    fn a_models_subagent_models_ride_on_its_binding() {
+        let config: Config = toml::from_str(
+            "workspace = \"/w\"\nstate_directory = \"/s\"\n\
+default_models = [\"big\", \"plain\"]\n\
+[models.big]\nprovider = \"p\"\nmodel = \"big-1\"\nbase_url = \"u\"\n\
+subagent_model = \"small\"\ntool_model = \"actor\"\n\
+[models.plain]\nprovider = \"p\"\nmodel = \"plain-1\"\nbase_url = \"u\"\n\
+[models.small]\nprovider = \"p\"\nmodel = \"small-1\"\nbase_url = \"u\"\n\
+tool_model = \"big\"\n\
+[models.actor]\nprovider = \"p\"\nmodel = \"actor-1\"\nbase_url = \"u\"\n\
+[[users]]\nname = \"a\"\n[[users]]\nname = \"b\"\nmodels = [\"plain\"]\n\
+[[users]]\nname = \"c\"\nmodels = [\"plain\"]\ntools = [\"memory\", \"subagents\"]\n",
+        )
+        .unwrap();
+        config.validate().unwrap();
+        let subagents = config.binding("big").unwrap().subagents.unwrap();
+        // Bound as models of their own: small's tool model is not passed on,
+        // since a subagent does not delegate.
+        let reader = subagents.default.unwrap();
+        assert_eq!(reader.model, "small-1");
+        assert!(reader.subagents.is_none());
+        assert_eq!(subagents.inherit.unwrap().model, "actor-1");
+        assert!(config.binding("plain").unwrap().subagents.is_none());
+        assert!(config.binding("nothing").is_none());
+
+        // Delegation is offered to users who have a model with subagent
+        // models, and to anyone who asks for it.
+        let delegates = |user: &str| {
+            config
+                .session_tools(user)
+                .contains(&"delegate_task".to_owned())
+        };
+        assert!(delegates("a"));
+        assert!(!delegates("b"));
+        assert!(delegates("c"));
     }
 
     #[test]

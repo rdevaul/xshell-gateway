@@ -273,6 +273,8 @@ fn a_chat_message_becomes_a_turn_with_that_users_memory_and_tools() {
             reserve_output_tokens: None,
             anthropic: Default::default(),
             fallback: None,
+            subagent_model: None,
+            tool_model: None,
         }),
         models: Default::default(),
         default_models: None,

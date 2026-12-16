@@ -61,6 +61,8 @@ Mattermost ─┴▶ gateway ──▶ session daemon (xshell) ──▶ model
   with `!model NAME`, keeping the conversation. A model can name a fallback
   that answers when it fails, and the answer says so. `!status`, and the
   agent's `session_status` tool, report which model is answering.
+- **Subagents.** The agent can hand a self-contained task to a subagent,
+  which can run on a model of its own, and on another again when it may act.
 - An end-to-end test of all of the above against a fake model
   (`tests/slice.rs`).
 - A live check against a real model, run by hand or weekly on a self-hosted
@@ -76,8 +78,6 @@ Mattermost ─┴▶ gateway ──▶ session daemon (xshell) ──▶ model
   chosen directories is being designed in xshell.
 - Channels and group chats (only direct messages are answered), Discord,
   images and voice.
-- Separate models for subagents and for tool calls. Subagents are not
-  offered in chat yet, and in xshell a subagent runs on its parent's model.
 - Skills, and signature checks on them.
 - Memory search; only whole files are read.
 - Summarizing old conversation, except with an Anthropic model and
@@ -259,8 +259,8 @@ base_url = "http://127.0.0.1:11434"
 context_tokens = 32768
 
 [[users]]
-name = "rich-work"
-mattermost = "rich"
+name = "alice-work"
+mattermost = "alice"
 models = ["local"]                     # replaces default_models for this user
 ```
 
@@ -282,9 +282,37 @@ may have done something. A fallback must be on the list of every user who
 has the model it backs up, so it never takes a conversation outside the
 approved models.
 
-**Status.** `!status` reports the model, the others available, and how much
-of the model's context window the conversation takes (an estimate, from
-xshell's own measure of the history; set `context_tokens` for a percentage).
+**Subagents.** With `delegate_task` the agent hands a self-contained task to
+a subagent, which starts without the conversation and returns its answer. A
+model can name the models its subagents run on:
+
+```toml
+[models.claude]
+# ...
+subagent_model = "local"      # subagents run here
+tool_model = "claude"         # ...except those given the agent's tools
+```
+
+A subagent the agent gives only its reading tools (`"tools": "read_only"`)
+runs on `subagent_model`. One given all of the agent's tools (`"tools":
+"inherit"`), which can write memory or add tasks, runs on `tool_model`, or on
+`subagent_model` when there's no `tool_model`. Without either, subagents run
+on the model itself. The agent can't pick a model; these come with the model
+the user is on, so a switch or a fallback brings its own. They needn't be on
+the user's list. A subagent can't start subagents of its own, so a subagent
+model's own `subagent_model` and `tool_model` are not used. This needs an
+xshell daemon at session protocol 39 or later, which the embedded one is.
+
+Users get `delegate_task` when one of their models names a subagent model,
+or when their `tools` list `subagents`. Their tools are fixed when their
+session is created, so they keep it on a model without subagent models,
+where subagents run on that model.
+
+**Status.** `!status` reports the model, the others available, the subagent
+models, and how much of the model's context window the conversation takes.
+That is the provider's count of the last request when the current model made
+it, and otherwise an estimate from xshell's measure of the history; set
+`context_tokens` for a percentage.
 Every agent has the `session_status` tool, which returns the same as JSON,
 so it can answer "which model are you?" without the model's name in the
 system prompt. That keeps the prompt the same across a switch.
@@ -300,6 +328,7 @@ configured. Shell access is a separate setting, `shell`.
 | `tools`: `memory` | `memory_read`, `memory_list`, `memory_write` | The user's own memory; shared memory read-only |
 | `tools`: `schedule` | `schedule_add`, `schedule_list`, `schedule_remove` | The user's own tasks |
 | `tools`: `web` | `web_search` | A search service: titles, addresses and snippets |
+| `tools`: `subagents` | `delegate_task` | A subagent with the agent's tools, or only those that read; see [Models](#models) |
 | `shell = "unrestricted"` | `run_shell` | **This machine**, as the account `sybild` runs under |
 
 ```toml

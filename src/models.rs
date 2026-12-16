@@ -188,6 +188,8 @@ impl Models {
                 "model": model.map(|model| model.model.as_str()),
                 "context_tokens": model.and_then(|model| model.context_tokens),
                 "fallback": model.and_then(|model| model.fallback.as_deref()),
+                "subagent_model": model.and_then(|model| model.subagent_model.as_deref()),
+                "tool_model": model.and_then(|model| model.tool_model.as_deref()),
             })
         };
         let activity = self.activity(user);
@@ -198,8 +200,14 @@ impl Models {
             "how_to_switch": "Only the user can switch, by sending !model NAME.",
             "last_turn": activity,
         });
-        if let Some(fullness) = self.fullness(user, &current) {
-            report["context_used_percent_estimate"] = json!(fullness);
+        match self.fullness(user, &current) {
+            Some(Fullness::Measured { percent, .. }) => {
+                report["context_used_percent"] = json!(percent);
+            }
+            Some(Fullness::Estimated { percent }) => {
+                report["context_used_percent_estimate"] = json!(percent);
+            }
+            None => {}
         }
         report
     }
@@ -226,23 +234,44 @@ impl Models {
         {
             lines.push(format!("If {current} fails, {fallback} answers instead."));
         }
+        if let Some(model) = self.model(&current) {
+            match (&model.subagent_model, &model.tool_model) {
+                (Some(reader), Some(actor)) if reader == actor => {
+                    lines.push(format!("Subagents: {reader}"));
+                }
+                (Some(reader), Some(actor)) => lines.push(format!(
+                    "Subagents: {reader}, or {actor} for those that use tools"
+                )),
+                (Some(reader), None) => lines.push(format!("Subagents: {reader}")),
+                (None, Some(actor)) => lines.push(format!(
+                    "Subagents: {current}, or {actor} for those that use tools"
+                )),
+                (None, None) => {}
+            }
+        }
         let activity = self.activity(user);
         if let Some(history) = activity.history {
-            let mut line = format!(
-                "Conversation: {} messages, about {} tokens",
-                history.messages,
-                thousands(history.estimated_tokens)
-            );
-            if let (Some(context), Some(fullness)) = (
-                self.model(&current).and_then(|model| model.context_tokens),
-                self.fullness(user, &current),
-            ) {
-                line.push_str(&format!(
-                    " of {}'s {} ({fullness}%)",
-                    current,
+            let context = self.model(&current).and_then(|model| model.context_tokens);
+            let line = match (self.fullness(user, &current), context) {
+                (Some(Fullness::Measured { tokens, percent }), Some(context)) => format!(
+                    "Conversation: {} messages; the last request was {} tokens, {percent}% of \
+{current}'s {}",
+                    history.messages,
+                    thousands(tokens),
                     thousands(context)
-                ));
-            }
+                ),
+                (Some(Fullness::Estimated { percent }), Some(context)) => format!(
+                    "Conversation: {} messages, about {} tokens of {current}'s {} ({percent}%)",
+                    history.messages,
+                    thousands(history.estimated_tokens),
+                    thousands(context)
+                ),
+                _ => format!(
+                    "Conversation: {} messages, about {} tokens",
+                    history.messages,
+                    thousands(history.estimated_tokens)
+                ),
+            };
             lines.push(line);
         }
         match (&activity.answered_by, &activity.fell_back_from) {
@@ -274,16 +303,43 @@ impl Models {
         }
     }
 
-    /// How much of `model`'s context window the history takes, in percent,
-    /// when the model's window is configured.
-    fn fullness(&self, user: &str, model: &str) -> Option<usize> {
+    /// How much of `model`'s context window the conversation takes, when
+    /// the model's window is configured. The provider's count of the last
+    /// request is used when `model` made it; after a switch or a fallback
+    /// that count is another model's, in another model's tokens, so the
+    /// history is estimated instead.
+    fn fullness(&self, user: &str, model: &str) -> Option<Fullness> {
         let context = self
             .model(model)?
             .context_tokens
             .filter(|&tokens| tokens > 0)?;
-        let history = self.activity(user).history?;
-        Some(history.estimated_tokens * 100 / context)
+        let activity = self.activity(user);
+        let measured = activity
+            .last_turn_tokens
+            .and_then(|tokens| tokens.last_prompt)
+            .filter(|_| activity.answered_by.as_deref() == Some(model));
+        match measured {
+            Some(tokens) => {
+                let tokens = usize::try_from(tokens).unwrap_or(usize::MAX);
+                Some(Fullness::Measured {
+                    tokens,
+                    percent: tokens.saturating_mul(100) / context,
+                })
+            }
+            None => Some(Fullness::Estimated {
+                percent: activity.history?.estimated_tokens * 100 / context,
+            }),
+        }
     }
+}
+
+/// How full a model's context window is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fullness {
+    /// From the provider's count of the last request's input.
+    Measured { tokens: usize, percent: usize },
+    /// From xshell's estimate of the history's size.
+    Estimated { percent: usize },
 }
 
 /// `12345` as `12,345`.
@@ -329,8 +385,8 @@ impl ToolProvider for StatusProvider {
             definition: ToolDefinition {
                 name: TOOL_NAMES[0].into(),
                 description: "Report which model is answering in this conversation, which \
-other models the user can switch to, whether the last answer came from a fallback model, and \
-roughly how much of the context window the conversation uses."
+other models the user can switch to, which models subagents run on, whether the last answer \
+came from a fallback model, and how much of the context window the conversation uses."
                     .into(),
                 parameters: json!({
                     "type": "object",
@@ -442,6 +498,31 @@ If big fails, small answers instead.\n\
 Conversation: 4 messages, about 400 tokens of big's 1,000 (40%)\n\
 Last answer: from small, because big was unavailable"
         );
+        // The provider's count of the last request, once the model on now
+        // has made one.
+        models.record("rich", |activity| {
+            activity.answered_by = Some("big".into());
+            activity.fell_back_from = None;
+            activity.last_turn_tokens = Some(TokenMeasure {
+                last_prompt: Some(612),
+                ..TokenMeasure::default()
+            });
+        });
+        let report = models.report("rich");
+        assert_eq!(report["context_used_percent"], 61);
+        assert!(report.get("context_used_percent_estimate").is_none());
+        assert!(
+            models.describe("rich").contains(
+                "Conversation: 4 messages; the last request was 612 tokens, 61% of big's 1,000"
+            ),
+            "{}",
+            models.describe("rich")
+        );
+        // A count from another model is in that model's tokens: estimated.
+        models.record("rich", |activity| {
+            activity.answered_by = Some("small".into());
+        });
+        assert_eq!(models.report("rich")["context_used_percent_estimate"], 40);
         // Another user's activity is their own.
         assert_eq!(models.describe("pat"), "Model: solo (solo-1)");
         assert_eq!(thousands(1_234_567), "1,234,567");

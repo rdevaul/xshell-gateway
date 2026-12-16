@@ -43,7 +43,10 @@ and a single process means one thing to start, stop and supervise.
    tools, bound to the user's chosen model, with the user's memory directory
    as its working directory. It records the session id in the `Directory`.
    After a switch the worker rebinds the session to the new model with its
-   history, so the conversation carries on.
+   history, so the conversation carries on. The binding carries the models
+   the model names for its subagents (`Config::binding`), and the daemon
+   builds a `delegate_task` subagent's model from it, held to the same
+   credential routes as the session's own.
 5. The worker submits the message as an agent turn.
 6. The daemon calls `WorkspaceContext` for the turn's system prompt, then
    runs the turn. Memory tool calls go to `MemoryProvider`.
