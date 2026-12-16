@@ -279,11 +279,16 @@ fn receive_forever(
     (received, failed)
 }
 
-async fn next(received: &mut mpsc::UnboundedReceiver<Inbound>) -> Inbound {
-    tokio::time::timeout(WAIT, received.recv())
-        .await
-        .expect("no message")
-        .unwrap()
+#[track_caller]
+fn next(received: &mut mpsc::UnboundedReceiver<Inbound>) -> impl Future<Output = Inbound> + '_ {
+    // Reported at the caller's line, which says which message is missing.
+    let caller = std::panic::Location::caller();
+    async move {
+        tokio::time::timeout(WAIT, received.recv())
+            .await
+            .unwrap_or_else(|_| panic!("no message by {caller}"))
+            .unwrap()
+    }
 }
 
 async fn until(what: &str, condition: impl Fn() -> bool) {
