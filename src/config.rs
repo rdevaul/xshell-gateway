@@ -187,6 +187,7 @@ impl Model {
             reserve_output_tokens: self.reserve_output_tokens,
             // Images from chat are not handled yet.
             vision: false,
+            max_images: None,
             anthropic: self.anthropic.clone(),
             // A credential command is named by the daemon's own profile,
             // never by the gateway.
