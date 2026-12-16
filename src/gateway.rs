@@ -9,6 +9,7 @@
 
 use crate::config::{Config, Shell};
 use crate::directory::{Directory, session_name};
+use crate::models::{HistorySize, Models};
 use crate::schedule::{ScheduleStore, Task};
 use crate::workspace::Workspace;
 use anyhow::{Context, Result, bail};
@@ -119,6 +120,7 @@ impl Gateway {
         config: Arc<Config>,
         directory: Arc<Directory>,
         store: Arc<ScheduleStore>,
+        models: Arc<Models>,
         transports: impl IntoIterator<Item = Arc<dyn Transport>>,
     ) -> Result<Self> {
         let mut by_service = BTreeMap::new();
@@ -132,6 +134,7 @@ impl Gateway {
             dispatcher: Arc::new(Dispatcher {
                 config,
                 directory,
+                models,
                 transports: Arc::new(by_service),
                 runtime: OnceLock::new(),
                 workers: Mutex::new(HashMap::new()),
@@ -201,6 +204,7 @@ async fn receive(dispatcher: Arc<Dispatcher>, transport: Arc<dyn Transport>) {
 pub struct Dispatcher {
     config: Arc<Config>,
     directory: Arc<Directory>,
+    models: Arc<Models>,
     transports: Transports,
     /// The gateway's async runtime, set when it starts running.
     runtime: OnceLock<tokio::runtime::Handle>,
@@ -253,10 +257,12 @@ impl Dispatcher {
                 user: user.to_owned(),
                 config: Arc::clone(&self.config),
                 directory: Arc::clone(&self.directory),
+                models: Arc::clone(&self.models),
                 transports: Arc::clone(&self.transports),
                 runtime: runtime.clone(),
                 pending: Arc::clone(&pending),
                 session: None,
+                notice: None,
             };
             thread::Builder::new()
                 .name(format!("chat-{user}"))
@@ -286,10 +292,13 @@ struct Worker {
     user: String,
     config: Arc<Config>,
     directory: Arc<Directory>,
+    models: Arc<Models>,
     transports: Transports,
     runtime: tokio::runtime::Handle,
     pending: Arc<AtomicUsize>,
     session: Option<Session>,
+    /// Something to tell the user with their next answer.
+    notice: Option<String>,
 }
 
 struct Session {
@@ -297,6 +306,8 @@ struct Session {
     id: String,
     /// The last event sequence this worker has read.
     after: u64,
+    /// The name of the model the session is bound to.
+    model: String,
 }
 
 /// Where an answer goes.
@@ -309,9 +320,56 @@ enum Destination {
 
 /// How a turn ended, when the daemon could be reached.
 enum Outcome {
-    Answer(String),
+    Answer {
+        text: String,
+        /// Which model answered, when it is not the one the user chose.
+        note: Option<String>,
+    },
     /// The turn failed or was cancelled; the reason is in the log.
     Failed,
+}
+
+/// How one model's try at a turn ended.
+enum Attempt {
+    Answer(String),
+    Failed {
+        /// Whether another model may try: the turn failed before any tool
+        /// was asked for, so xshell rolled it back, and not because of a
+        /// limit.
+        retryable: bool,
+    },
+}
+
+/// A message to the gateway itself rather than the agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    /// `!model`: which model, and which others; `!model NAME`: switch.
+    Model(Option<String>),
+    /// `!status`: the model and the conversation's size.
+    Status,
+}
+
+impl Command {
+    /// `text` as a command, if it is one. Commands start with `!`, since
+    /// Mattermost keeps `/` for its own; Telegram's `/model` also works,
+    /// with or without the bot's name after an `@`.
+    pub fn parse(text: &str) -> Option<Self> {
+        let text = text.trim();
+        let (word, rest) = text
+            .split_once(char::is_whitespace)
+            .map_or((text, ""), |(word, rest)| (word, rest.trim()));
+        let word = word
+            .strip_prefix('!')
+            .or_else(|| word.strip_prefix('/'))?
+            .split('@')
+            .next()?
+            .to_ascii_lowercase();
+        match word.as_str() {
+            "model" => Some(Self::Model((!rest.is_empty()).then(|| rest.to_lowercase()))),
+            "status" if rest.is_empty() => Some(Self::Status),
+            _ => None,
+        }
+    }
 }
 
 impl Worker {
@@ -359,16 +417,20 @@ impl Worker {
         };
         match job {
             Job::Chat(message) => {
+                let to = Destination::Chat(message.service, message.chat.clone());
+                if let Some(command) = Command::parse(&message.text) {
+                    return Some((to, self.command(command)));
+                }
                 let typing = self.typing(message.service, &message.chat);
                 let outcome = self.turn(&message.text);
                 if let Some(typing) = typing {
                     typing.abort();
                 }
                 let reply = match outcome {
-                    Outcome::Answer(answer) => answer,
+                    Outcome::Answer { text, note } => self.with_notes(text, note),
                     Outcome::Failed => FAILED_REPLY.to_owned(),
                 };
-                Some((Destination::Chat(message.service, message.chat), reply))
+                Some((to, reply))
             }
             Job::Heartbeat => {
                 let chat = home()?;
@@ -382,9 +444,8 @@ impl Worker {
                 };
                 // A failed heartbeat is not worth a message; it is logged.
                 match self.turn(&prompt) {
-                    Outcome::Answer(answer) => {
-                        crate::heartbeat::visible(&answer).map(|text| (chat, text))
-                    }
+                    Outcome::Answer { text, note } => crate::heartbeat::visible(&text)
+                        .map(|text| (chat, self.with_notes(text, note))),
                     Outcome::Failed => None,
                 }
             }
@@ -396,7 +457,7 @@ message from them; your answer will be sent to them.]\n\n{}",
                     task.id, self.user, task.created, task.prompt
                 );
                 let reply = match self.turn(&prompt) {
-                    Outcome::Answer(answer) => answer,
+                    Outcome::Answer { text, note } => self.with_notes(text, note),
                     Outcome::Failed => format!(
                         "Sorry, your scheduled task {} couldn't run: {}",
                         task.id, task.prompt
@@ -420,24 +481,193 @@ message from them; your answer will be sent to them.]\n\n{}",
         }))
     }
 
-    /// Run one turn for `text`. A failure to reach the daemon is logged and
-    /// reported as a failed turn, and the connection is reopened next time.
-    fn turn(&mut self, text: &str) -> Outcome {
-        match self.try_turn(text) {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                eprintln!("gateway: {}'s turn failed: {error:#}", self.user);
-                self.session = None;
-                Outcome::Failed
-            }
+    /// `text` with what the user should be told after it.
+    fn with_notes(&mut self, text: String, note: Option<String>) -> String {
+        let notes: Vec<String> = self.notice.take().into_iter().chain(note).collect();
+        match notes.is_empty() {
+            true => text,
+            false => format!("{text}\n\n{}", notes.join("\n")),
         }
     }
 
-    fn try_turn(&mut self, text: &str) -> Result<Outcome> {
+    /// Answer a command, without the agent.
+    fn command(&mut self, command: Command) -> String {
+        let reply = match command {
+            Command::Status => {
+                // Measure the conversation now, if the daemon can be reached;
+                // otherwise report what the last turn left.
+                if let Err(error) = self.measure() {
+                    eprintln!(
+                        "gateway: cannot measure {}'s conversation: {error:#}",
+                        self.user
+                    );
+                    self.session = None;
+                }
+                self.models.describe(&self.user)
+            }
+            Command::Model(None) => {
+                let current = self.models.current(&self.user);
+                let others: Vec<String> = self
+                    .config
+                    .models_for(&self.user)
+                    .into_iter()
+                    .filter(|name| *name != current)
+                    .collect();
+                let mut reply = format!("You're talking with {}.", self.models.label(&current));
+                if others.is_empty() {
+                    reply.push_str(" It's the only model set up for you.");
+                } else {
+                    reply.push_str(&format!(
+                        " You can switch to {} with !model NAME.",
+                        others.join(", ")
+                    ));
+                }
+                reply
+            }
+            Command::Model(Some(name)) => self.switch(&name),
+        };
+        self.with_notes(reply, None)
+    }
+
+    /// `!model NAME`: put the user on `name` from now on.
+    fn switch(&mut self, name: &str) -> String {
+        let allowed = self.config.models_for(&self.user);
+        if !allowed.iter().any(|model| model == name) {
+            return format!(
+                "There's no model called {name} for you. You can use {}.",
+                allowed.join(", ")
+            );
+        }
+        let previous = self.models.current(&self.user);
+        if name == previous {
+            return format!("You're already talking with {}.", self.models.label(name));
+        }
+        if let Err(error) = self.models.choose(&self.user, name) {
+            eprintln!(
+                "gateway: cannot keep {}'s model choice: {error:#}",
+                self.user
+            );
+            return FAILED_REPLY.to_owned();
+        }
+        // Rebind now, so that a problem is logged here; the next turn
+        // tries again either way.
+        if let Err(error) = self.bind(name) {
+            eprintln!(
+                "gateway: cannot move {}'s conversation to {name}: {error:#}",
+                self.user
+            );
+            self.session = None;
+        }
+        let mut reply = format!(
+            "Switched to {}. The conversation carries on where it was.",
+            self.models.label(name)
+        );
+        let window = |model: &str| {
+            self.models
+                .model(model)
+                .and_then(|model| model.context_tokens)
+        };
+        if let (Some(before), Some(after)) = (window(&previous), window(name))
+            && after < before
+        {
+            reply.push_str(&format!(
+                " {name} has a smaller context window than {previous}, so it may see less of \
+the earlier conversation."
+            ));
+        }
+        reply
+    }
+
+    /// Bind the session to the model called `name`, keeping its
+    /// conversation, opening the session first if need be.
+    fn bind(&mut self, name: &str) -> Result<()> {
         if self.session.is_none() {
             self.session = Some(self.open_session()?);
         }
         let session = self.session.as_mut().expect("the session was just opened");
+        if session.model == name {
+            return Ok(());
+        }
+        let model = self
+            .models
+            .model(name)
+            .with_context(|| format!("there is no model {name}"))?;
+        let snapshot = session.client.snapshot(session.id.clone())?;
+        session.client.update(
+            session.id.clone(),
+            model.binding(),
+            snapshot.descriptor.cwd,
+            snapshot.history,
+        )?;
+        session.model = name.to_owned();
+        Ok(())
+    }
+
+    /// Record the size of the conversation as it is now.
+    fn measure(&mut self) -> Result<()> {
+        if self.session.is_none() {
+            self.session = Some(self.open_session()?);
+        }
+        let session = self.session.as_mut().expect("the session was just opened");
+        let history = session.client.snapshot(session.id.clone())?.history;
+        self.models.record(&self.user, |activity| {
+            activity.history = Some(HistorySize::of(&history));
+        });
+        Ok(())
+    }
+
+    /// Run one turn for `text` on the user's model, or on its fallbacks if
+    /// it fails before doing anything. A failure to reach the daemon is
+    /// logged and reported as a failed turn, and the connection is reopened
+    /// next time.
+    fn turn(&mut self, text: &str) -> Outcome {
+        let chosen = self.models.current(&self.user);
+        let allowed = self.config.models_for(&self.user);
+        let mut model = chosen.clone();
+        let mut tried = Vec::new();
+        loop {
+            tried.push(model.clone());
+            match self.bind(&model).and_then(|()| self.try_turn(text)) {
+                Ok(Attempt::Answer(text)) => {
+                    let fell_back_from = (model != chosen).then(|| chosen.clone());
+                    let note = fell_back_from
+                        .as_ref()
+                        .map(|from| format!("(answered by {model}: {from} was unavailable)"));
+                    self.models.record(&self.user, |activity| {
+                        activity.answered_by = Some(model.clone());
+                        activity.fell_back_from = fell_back_from;
+                    });
+                    return Outcome::Answer { text, note };
+                }
+                Ok(Attempt::Failed { retryable }) => {
+                    let fallback = self
+                        .models
+                        .model(&model)
+                        .and_then(|model| model.fallback.clone())
+                        .filter(|next| allowed.contains(next) && !tried.contains(next));
+                    match fallback {
+                        Some(next) if retryable => {
+                            eprintln!(
+                                "gateway: {}'s turn failed on {model}; trying {next}",
+                                self.user
+                            );
+                            model = next;
+                        }
+                        _ => return Outcome::Failed,
+                    }
+                }
+                Err(error) => {
+                    eprintln!("gateway: {}'s turn failed: {error:#}", self.user);
+                    self.session = None;
+                    return Outcome::Failed;
+                }
+            }
+        }
+    }
+
+    /// Run one turn for `text` on the session's current model.
+    fn try_turn(&mut self, text: &str) -> Result<Attempt> {
+        let session = self.session.as_mut().context("no session is open")?;
         let (approval, limits) = match self.config.shell(&self.user) {
             // An unrestricted shell runs commands without asking, and gets
             // the long limits that builds and test suites need.
@@ -458,6 +688,10 @@ message from them; your answer will be sent to them.]\n\n{}",
             None,
         )?;
         let mut answer = None;
+        // Whether a tool was asked for: then the turn may have done
+        // something, and is not tried again on another model.
+        let mut acted = false;
+        let mut usage = None;
         loop {
             let batch = session
                 .client
@@ -475,6 +709,7 @@ message from them; your answer will be sent to them.]\n\n{}",
                             partial: false,
                             ..
                         } => answer = Some(content),
+                        ExecutionEvent::ToolRequested { .. } => acted = true,
                         ExecutionEvent::ApprovalRequested { call, .. } => {
                             session.client.approve(
                                 session.id.clone(),
@@ -486,25 +721,35 @@ message from them; your answer will be sent to them.]\n\n{}",
                         }
                         _ => {}
                     },
+                    SessionEventKind::TurnSummary { usage: summary, .. } => {
+                        usage = summary.map(|summary| summary.tokens);
+                    }
                     SessionEventKind::TurnCompleted => {
+                        let history = session.client.snapshot(session.id.clone())?.history;
+                        self.models.record(&self.user, |activity| {
+                            activity.history = Some(HistorySize::of(&history));
+                            activity.last_turn_tokens = usage;
+                        });
                         return Ok(match answer.filter(|answer| !answer.trim().is_empty()) {
-                            Some(answer) => Outcome::Answer(answer),
+                            Some(answer) => Attempt::Answer(answer),
                             None => {
                                 eprintln!(
                                     "gateway: {}'s turn {turn_id} ended with no answer",
                                     self.user
                                 );
-                                Outcome::Failed
+                                Attempt::Failed { retryable: false }
                             }
                         });
                     }
-                    SessionEventKind::TurnFailed { message, .. } => {
+                    SessionEventKind::TurnFailed { message, reason } => {
                         eprintln!("gateway: {}'s turn {turn_id} failed: {message}", self.user);
-                        return Ok(Outcome::Failed);
+                        return Ok(Attempt::Failed {
+                            retryable: reason.is_none() && !acted,
+                        });
                     }
                     SessionEventKind::TurnCancelled => {
                         eprintln!("gateway: {}'s turn {turn_id} was cancelled", self.user);
-                        return Ok(Outcome::Failed);
+                        return Ok(Attempt::Failed { retryable: false });
                     }
                     _ => {}
                 }
@@ -514,10 +759,21 @@ message from them; your answer will be sent to them.]\n\n{}",
 
     /// Connect to the daemon and attach this user's session, creating it the
     /// first time and bringing an older one up to date.
-    fn open_session(&self) -> Result<Session> {
+    fn open_session(&mut self) -> Result<Session> {
         let mut client = connect(&self.config.socket())?;
         let name = session_name(&self.user);
-        let model = self.config.model.binding();
+        let (model_name, withdrawn) = self.models.resolve(&self.user);
+        if let Some(withdrawn) = withdrawn {
+            self.notice = Some(format!(
+                "({withdrawn} is no longer available to you, so you're talking with \
+{model_name} now.)"
+            ));
+        }
+        let model = self
+            .models
+            .model(&model_name)
+            .with_context(|| format!("there is no model {model_name}"))?
+            .binding();
         let tools = SessionTools::Only(self.config.session_tools(&self.user));
         let creation = |history: Vec<ChatMessage>| -> Result<SessionCreation> {
             Ok(SessionCreation {
@@ -556,8 +812,8 @@ message from them; your answer will be sent to them.]\n\n{}",
                 client.close(None)?;
                 client.create(creation(snapshot.history)?)?
             } else if snapshot.descriptor.model != model {
-                // The configured model changed; the conversation carries on
-                // with the new one.
+                // The user's model, or its configuration, changed; the
+                // conversation carries on with it.
                 client.update(
                     snapshot.descriptor.id.clone(),
                     model,
@@ -577,6 +833,7 @@ message from them; your answer will be sent to them.]\n\n{}",
             client,
             id,
             after: 0,
+            model: model_name,
         })
     }
 }
@@ -652,6 +909,31 @@ mod tests {
             stamped("I like tea", now),
             "[Monday 2026-11-23 09:05, local time]\n\nI like tea"
         );
+    }
+
+    #[test]
+    fn commands_start_with_a_bang_or_a_slash_and_anything_else_is_for_the_agent() {
+        assert_eq!(Command::parse("!model"), Some(Command::Model(None)));
+        assert_eq!(
+            Command::parse("  !Model  Small "),
+            Some(Command::Model(Some("small".into())))
+        );
+        assert_eq!(
+            Command::parse("/model@sybil_bot bg10"),
+            Some(Command::Model(Some("bg10".into())))
+        );
+        assert_eq!(Command::parse("!status"), Some(Command::Status));
+        assert_eq!(Command::parse("/status"), Some(Command::Status));
+        for text in [
+            "model",
+            "!models",
+            "!status please",
+            "Hi! model trains are fun",
+            "",
+            "!",
+        ] {
+            assert_eq!(Command::parse(text), None, "{text:?}");
+        }
     }
 
     #[test]

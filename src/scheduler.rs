@@ -125,7 +125,7 @@ mod tests {
             workspace: "/w".into(),
             state_directory: "/s".into(),
             xshell_config: None,
-            model: Model {
+            model: Some(Model {
                 profile_name: None,
                 provider: "ollama".into(),
                 model: "m".into(),
@@ -135,7 +135,10 @@ mod tests {
                 context_tokens: None,
                 anthropic: Default::default(),
                 reserve_output_tokens: None,
-            },
+                fallback: None,
+            }),
+            models: Default::default(),
+            default_models: None,
             telegram: None,
             mattermost: None,
             web_search: None,
@@ -148,6 +151,7 @@ mod tests {
                     home: None,
                     tools: None,
                     shell: None,
+                    models: None,
                 })
                 .to_vec(),
         }

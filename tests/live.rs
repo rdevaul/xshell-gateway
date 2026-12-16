@@ -33,6 +33,7 @@ use tempfile::TempDir;
 use xshell_gateway::config::{Config, Model, Shell, User};
 use xshell_gateway::directory::Directory;
 use xshell_gateway::gateway::{Gateway, Inbound, Job, Service, Transport};
+use xshell_gateway::models::Models;
 use xshell_gateway::schedule::{ScheduleStore, Task, When};
 
 const ALICE: i64 = 1001;
@@ -480,7 +481,7 @@ api_key_env = \"{key}\"\n",
         workspace: workspace.clone(),
         state_directory: root.join("state"),
         xshell_config: Some(xshell_config),
-        model: Model {
+        model: Some(Model {
             profile_name: Some("live".into()),
             provider: endpoint.provider.clone(),
             model: endpoint.model.clone(),
@@ -490,7 +491,10 @@ api_key_env = \"{key}\"\n",
             context_tokens: endpoint.context_tokens,
             reserve_output_tokens: None,
             anthropic: Default::default(),
-        },
+            fallback: None,
+        }),
+        models: Default::default(),
+        default_models: None,
         telegram: None,
         mattermost: None,
         web_search: None,
@@ -503,6 +507,7 @@ api_key_env = \"{key}\"\n",
                 home: None,
                 tools: None,
                 shell: Some(Shell::Unrestricted),
+                models: None,
             },
             User {
                 name: "bob".into(),
@@ -511,6 +516,7 @@ api_key_env = \"{key}\"\n",
                 home: None,
                 tools: None,
                 shell: None,
+                models: None,
             },
         ],
     });
@@ -519,9 +525,15 @@ api_key_env = \"{key}\"\n",
 
     let directory = Arc::new(Directory::default());
     let store = Arc::new(ScheduleStore::new(&config.workspace));
+    let models = Arc::new(Models::load(Arc::clone(&config)));
     {
-        let daemon =
-            xshell_gateway::daemon(&config, Arc::clone(&directory), Arc::clone(&store)).unwrap();
+        let daemon = xshell_gateway::daemon(
+            &config,
+            Arc::clone(&directory),
+            Arc::clone(&store),
+            Arc::clone(&models),
+        )
+        .unwrap();
         let arguments = xshell_gateway::daemon_arguments(&config);
         thread::spawn(move || daemon.run_with_args(arguments));
     }
@@ -535,6 +547,7 @@ api_key_env = \"{key}\"\n",
         Arc::clone(&config),
         directory,
         store,
+        models,
         [chat as Arc<dyn Transport>],
     )
     .unwrap();

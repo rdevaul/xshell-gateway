@@ -10,6 +10,7 @@ use xshell_gateway::config::Config;
 use xshell_gateway::directory::Directory;
 use xshell_gateway::gateway::{Gateway, Service, Transport};
 use xshell_gateway::mattermost::Mattermost;
+use xshell_gateway::models::Models;
 use xshell_gateway::schedule::ScheduleStore;
 use xshell_gateway::telegram::Telegram;
 
@@ -57,7 +58,13 @@ fn run(config: Config) -> Result<()> {
     let config = Arc::new(config);
     let directory = Arc::new(Directory::default());
     let store = Arc::new(ScheduleStore::new(&config.workspace));
-    let daemon = xshell_gateway::daemon(&config, Arc::clone(&directory), Arc::clone(&store))?;
+    let models = Arc::new(Models::load(Arc::clone(&config)));
+    let daemon = xshell_gateway::daemon(
+        &config,
+        Arc::clone(&directory),
+        Arc::clone(&store),
+        Arc::clone(&models),
+    )?;
     // Read the token before anything starts, so a missing one stops the
     // process instead of leaving a daemon nobody can talk to.
     let mut transports: Vec<Arc<dyn Transport>> = Vec::new();
@@ -89,7 +96,7 @@ fn run(config: Config) -> Result<()> {
     if transports.is_empty() {
         eprintln!("sybild: no chat service is configured; running the session daemon only");
     } else {
-        let gateway = Gateway::new(Arc::clone(&config), directory, store, transports)?;
+        let gateway = Gateway::new(Arc::clone(&config), directory, store, models, transports)?;
         // The gateway is a thread of the daemon's own process, which is
         // what lets it connect: the daemon refuses its child processes.
         thread::Builder::new()
@@ -116,10 +123,25 @@ fn check(config: &Config) -> Result<()> {
         println!("  {name}: {}", if present { "found" } else { "missing" });
     }
     println!("state directory: {}", config.state_directory.display());
-    println!(
-        "model: {} {} at {}",
-        config.model.provider, config.model.model, config.model.base_url
-    );
+    let names: Vec<String> = match &config.model {
+        Some(_) => vec![xshell_gateway::config::DEFAULT_MODEL_NAME.to_owned()],
+        None => config.models.keys().cloned().collect(),
+    };
+    println!("models:");
+    for name in &names {
+        let model = config.model_named(name).expect("a configured model");
+        println!(
+            "  {name}: {} {} at {}{}",
+            model.provider,
+            model.model,
+            model.base_url,
+            model
+                .fallback
+                .as_deref()
+                .map(|fallback| format!(", falls back to {fallback}"))
+                .unwrap_or_default()
+        );
+    }
     match &config.telegram {
         Some(telegram) => {
             let set = std::env::var_os(&telegram.token_env).is_some_and(|token| !token.is_empty());
@@ -182,8 +204,9 @@ fn check(config: &Config) -> Result<()> {
             false => accounts.join(", "),
         };
         println!(
-            "  {} ({account}): {}{}",
+            "  {} ({account}): models {}; {}{}",
             user.name,
+            config.models_for(&user.name).join(", "),
             config.tool_groups(&user.name).join(", "),
             match user.shell {
                 Some(_) => ", UNRESTRICTED SHELL",

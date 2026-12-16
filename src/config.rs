@@ -3,7 +3,7 @@
 use crate::gateway::Service;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use xshell_core::AnthropicSettings;
 use xshell_session::ModelBinding;
@@ -21,8 +21,19 @@ pub struct Config {
     /// profiles, limits, audit. Without it the daemon uses its defaults.
     #[serde(default)]
     pub xshell_config: Option<PathBuf>,
-    /// The model every user's session is bound to.
-    pub model: Model,
+    /// The one model every user's session is bound to, named `default`.
+    /// Use `[models.NAME]` instead to offer several.
+    #[serde(default)]
+    pub model: Option<Model>,
+    /// The models users can switch between, by name (see
+    /// [`crate::models`]).
+    #[serde(default)]
+    pub models: BTreeMap<String, Model>,
+    /// The models a user without their own `models` list may use; the
+    /// first is where their conversation starts. Needed when `[models]`
+    /// names more than one.
+    #[serde(default)]
+    pub default_models: Option<Vec<String>>,
     #[serde(default)]
     pub telegram: Option<Telegram>,
     #[serde(default)]
@@ -117,19 +128,25 @@ pub struct Model {
     /// The field names are those of an xshell model profile.
     #[serde(default)]
     pub anthropic: AnthropicSettings,
+    /// The model that answers instead when this one fails before doing
+    /// anything. It must be on the list of every user who has this one.
+    #[serde(default)]
+    pub fallback: Option<String>,
 }
 
 impl Model {
     /// Refuse Anthropic settings the provider would reject, here rather than
-    /// on every turn, and Anthropic settings on another provider.
-    pub fn validate(&self) -> Result<()> {
+    /// on every turn, and Anthropic settings on another provider. `section`
+    /// is the model's table, such as `[models.claude]`, for messages.
+    pub fn validate(&self, section: &str) -> Result<()> {
+        let table = format!("{}.anthropic]", section.trim_end_matches(']'));
         if self.provider == "anthropic" {
             xshell_adapters::AnthropicOptions::from_settings(&self.anthropic)
                 .map_err(anyhow::Error::msg)
-                .context("invalid [model.anthropic]")?;
+                .with_context(|| format!("invalid {table}"))?;
         } else if !self.anthropic.is_default() {
             bail!(
-                "[model.anthropic] applies only to provider = \"anthropic\", not {:?}",
+                "{table} applies only to provider = \"anthropic\", not {:?}",
                 self.provider
             );
         }
@@ -206,7 +223,14 @@ pub struct User {
     /// Shell access; none when absent.
     #[serde(default)]
     pub shell: Option<Shell>,
+    /// The models this user may switch between, replacing `default_models`;
+    /// the first is where their conversation starts.
+    #[serde(default)]
+    pub models: Option<Vec<String>>,
 }
+
+/// The name `[model]` is known by.
+pub const DEFAULT_MODEL_NAME: &str = "default";
 
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
@@ -219,7 +243,7 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
-        self.model.validate()?;
+        self.validate_models()?;
         for (name, path) in [
             ("workspace", &self.workspace),
             ("state_directory", &self.state_directory),
@@ -313,6 +337,98 @@ which one heartbeats and scheduled tasks go to",
         Ok(())
     }
 
+    fn validate_models(&self) -> Result<()> {
+        match (&self.model, self.models.is_empty()) {
+            (Some(_), false) => bail!("use either [model] or [models.NAME], not both"),
+            (None, true) => bail!("there is no model: add a [model] or [models.NAME] section"),
+            (Some(_), true) if self.default_models.is_some() => {
+                bail!("default_models needs [models.NAME] sections; [model] is the only model")
+            }
+            (None, false) if self.default_models.is_none() && self.models.len() > 1 => bail!(
+                "there are several [models.NAME], so default_models must say which ones users \
+get, the first being where they start"
+            ),
+            _ => {}
+        }
+        if let Some(model) = &self.model {
+            model.validate("[model]")?;
+        }
+        for (name, model) in &self.models {
+            validate_model_name(name)?;
+            model.validate(&format!("[models.{name}]"))?;
+            if let Some(fallback) = &model.fallback {
+                if fallback == name {
+                    bail!("[models.{name}] falls back to itself");
+                }
+                if !self.models.contains_key(fallback) {
+                    bail!("[models.{name}] falls back to {fallback:?}, which is not a model");
+                }
+            }
+        }
+        if self
+            .model
+            .as_ref()
+            .is_some_and(|model| model.fallback.is_some())
+        {
+            bail!("[model] is the only model, so it has nothing to fall back to");
+        }
+        let check = |whose: &str, list: &[String]| -> Result<()> {
+            if list.is_empty() {
+                bail!("{whose} lists no models");
+            }
+            let mut seen = HashSet::new();
+            for name in list {
+                let Some(model) = self.model_named(name) else {
+                    bail!("{whose} lists {name:?}, which is not a model");
+                };
+                if !seen.insert(name.as_str()) {
+                    bail!("{whose} lists model {name:?} twice");
+                }
+                if let Some(fallback) = &model.fallback
+                    && !list.contains(fallback)
+                {
+                    bail!(
+                        "{whose} has {name:?}, which falls back to {fallback:?}, so must have \
+{fallback:?} too"
+                    );
+                }
+            }
+            Ok(())
+        };
+        if let Some(list) = &self.default_models {
+            check("default_models", list)?;
+        }
+        for user in &self.users {
+            if let Some(list) = &user.models {
+                check(&format!("user {:?}", user.name), list)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The model called `name`.
+    pub fn model_named(&self, name: &str) -> Option<&Model> {
+        match &self.model {
+            Some(model) => (name == DEFAULT_MODEL_NAME).then_some(model),
+            None => self.models.get(name),
+        }
+    }
+
+    /// The names of the models `user` may use, the one they start on first.
+    pub fn models_for(&self, user: &str) -> Vec<String> {
+        if self.model.is_some() {
+            return vec![DEFAULT_MODEL_NAME.to_owned()];
+        }
+        if let Some(list) = self.user(user).and_then(|user| user.models.clone()) {
+            return list;
+        }
+        match &self.default_models {
+            Some(list) => list.clone(),
+            // Validation allows this only with a single model.
+            None => self.models.keys().cloned().collect(),
+        }
+    }
+
     /// The embedded daemon's socket.
     pub fn socket(&self) -> PathBuf {
         self.state_directory.join("xshelld.sock")
@@ -343,6 +459,12 @@ which one heartbeats and scheduled tasks go to",
             .filter(|(group, _)| groups.contains(group))
             .flat_map(|(_, tools)| tools.iter().map(|tool| (*tool).to_owned()))
             .collect();
+        // Every session can say which model it is on.
+        tools.extend(
+            crate::models::TOOL_NAMES
+                .iter()
+                .map(|tool| (*tool).to_owned()),
+        );
         if self.shell(user).is_some() {
             tools.push(SHELL_TOOL.to_owned());
         }
@@ -444,6 +566,23 @@ fn validate_mattermost_username(username: &str) -> Result<()> {
     Ok(())
 }
 
+/// A model's name is typed in a chat command.
+fn validate_model_name(name: &str) -> Result<()> {
+    let mut chars = name.chars();
+    let valid = name.len() <= 32
+        && chars
+            .next()
+            .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "._-".contains(c));
+    if !valid {
+        bail!(
+            "model name {name:?} must be 1 to 32 characters of a-z, 0-9, ., _ and -, starting \
+with a letter or digit"
+        );
+    }
+    Ok(())
+}
+
 /// A user name becomes a directory name and part of a session name.
 pub fn validate_user_name(name: &str) -> Result<()> {
     let mut chars = name.chars();
@@ -478,7 +617,7 @@ mod tests {
         );
         assert!(config.user_for(Service::Telegram, "1").is_none());
         assert_eq!(config.socket(), config.state_directory.join("xshelld.sock"));
-        assert!(!config.model.binding().vision);
+        assert!(!config.model_named("default").unwrap().binding().vision);
         let heartbeat = config.heartbeat.as_ref().unwrap();
         assert_eq!(heartbeat.every_minutes, 30);
         assert!(heartbeat.active_hours().unwrap().is_some());
@@ -507,7 +646,8 @@ mod tests {
                 "schedule_add",
                 "schedule_list",
                 "schedule_remove",
-                "web_search"
+                "web_search",
+                "session_status"
             ]
         );
         assert_eq!(config.session_tools("alice").last().unwrap(), "run_shell");
@@ -524,7 +664,12 @@ tools = [\"memory\"]\n",
         // A listed selection replaces the default; it does not add to it.
         assert_eq!(
             plain.session_tools("b"),
-            ["memory_read", "memory_list", "memory_write"]
+            [
+                "memory_read",
+                "memory_list",
+                "memory_write",
+                "session_status"
+            ]
         );
     }
 
@@ -723,6 +868,107 @@ provider = \"p\"\nmodel = \"m\"\nbase_url = \"u\"\n[[users]]\nname = \"rich\"\n{
     }
 
     #[test]
+    fn users_get_the_default_models_unless_they_list_their_own() {
+        let models = "default_models = [\"big\", \"small\"]\n\
+[models.big]\nprovider = \"p\"\nmodel = \"b\"\nbase_url = \"u\"\nfallback = \"small\"\n\
+[models.small]\nprovider = \"p\"\nmodel = \"s\"\nbase_url = \"u\"\n\
+[models.work]\nprovider = \"p\"\nmodel = \"w\"\nbase_url = \"u\"\n";
+        let config = |users: &str| -> Result<Config> {
+            let config: Config = toml::from_str(&format!(
+                "workspace = \"/w\"\nstate_directory = \"/s\"\n{models}{users}"
+            ))?;
+            config.validate()?;
+            Ok(config)
+        };
+        let config =
+            config("[[users]]\nname = \"a\"\n[[users]]\nname = \"b\"\nmodels = [\"work\"]\n")
+                .unwrap();
+        assert_eq!(config.models_for("a"), ["big", "small"]);
+        // A user's own list replaces the default; it does not add to it.
+        assert_eq!(config.models_for("b"), ["work"]);
+        assert_eq!(config.model_named("work").unwrap().model, "w");
+        assert!(config.model_named("default").is_none());
+
+        // `[model]` alone is the one model, named `default`.
+        let single = with_users("[[users]]\nname = \"a\"\n");
+        single.unwrap();
+        let legacy: Config = toml::from_str(
+            "workspace = \"/w\"\nstate_directory = \"/s\"\n\
+[model]\nprovider = \"p\"\nmodel = \"m\"\nbase_url = \"u\"\n[[users]]\nname = \"a\"\n",
+        )
+        .unwrap();
+        assert_eq!(legacy.models_for("a"), ["default"]);
+        assert_eq!(legacy.model_named("default").unwrap().model, "m");
+    }
+
+    #[test]
+    fn model_lists_and_fallbacks_are_checked() {
+        let model = |name: &str, extra: &str| {
+            format!("[models.{name}]\nprovider = \"p\"\nmodel = \"m\"\nbase_url = \"u\"\n{extra}")
+        };
+        let check = |source: String| -> Result<()> {
+            toml::from_str::<Config>(&format!(
+                "workspace = \"/w\"\nstate_directory = \"/s\"\n{source}"
+            ))?
+            .validate()
+        };
+        let two = format!("{}{}", model("a", ""), model("b", ""));
+        // One of [models] is enough without a default list.
+        check(model("a", "")).unwrap();
+        for (source, message) in [
+            (String::new(), "there is no model"),
+            (
+                format!(
+                    "[model]\nprovider = \"p\"\nmodel = \"m\"\nbase_url = \"u\"\n{}",
+                    model("a", "")
+                ),
+                "not both",
+            ),
+            (two.clone(), "default_models must say"),
+            (format!("default_models = []\n{two}"), "lists no models"),
+            (
+                format!("default_models = [\"a\", \"c\"]\n{two}"),
+                "\"c\", which is not a model",
+            ),
+            (format!("default_models = [\"a\", \"a\"]\n{two}"), "twice"),
+            (model("Big", ""), "model name \"Big\""),
+            (model("a", "fallback = \"a\"\n"), "falls back to itself"),
+            (
+                model("a", "fallback = \"z\"\n"),
+                "falls back to \"z\", which is not a model",
+            ),
+            // A fallback must be one the user may use.
+            (
+                format!(
+                    "default_models = [\"a\"]\n{}{}",
+                    model("a", "fallback = \"b\"\n"),
+                    model("b", "")
+                ),
+                "must have \"b\" too",
+            ),
+            (
+                format!(
+                    "default_models = [\"a\", \"b\"]\n{two}[[users]]\nname = \"u\"\nmodels = [\"x\"]\n"
+                ),
+                "user \"u\" lists \"x\"",
+            ),
+            (
+                format!(
+                    "{}[models.a.anthropic]\neffort = \"high\"\n",
+                    model("a", "")
+                ),
+                "[models.a.anthropic] applies only",
+            ),
+        ] {
+            let error = check(source.clone()).unwrap_err();
+            assert!(
+                format!("{error:#}").contains(message),
+                "{source}: {error:#}"
+            );
+        }
+    }
+
+    #[test]
     fn paths_must_be_absolute_and_unknown_keys_are_refused() {
         let relative = "workspace = \"w\"\nstate_directory = \"/s\"\n\
 [model]\nprovider = \"p\"\nmodel = \"m\"\nbase_url = \"u\"\n";
@@ -750,7 +996,7 @@ provider = \"p\"\nmodel = \"m\"\nbase_url = \"u\"\n[[users]]\nname = \"rich\"\n{
             "effort = \"medium\"\ncontext_management = \"compact\"\n",
         )
         .unwrap();
-        let binding = config.model.binding();
+        let binding = config.model_named("default").unwrap().binding();
         assert_eq!(binding.anthropic.effort.as_deref(), Some("medium"));
         assert!(binding.anthropic.compacts_on_server());
         assert!(!binding.api_key_command);

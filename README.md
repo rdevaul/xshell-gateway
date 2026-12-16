@@ -57,6 +57,10 @@ Mattermost ─┴▶ gateway ──▶ session daemon (xshell) ──▶ model
   configuration gives that user, and a shell only if they are given one.
 - **Heartbeats.** Every so often the assistant goes through a checklist and
   messages you only if something needs your attention.
+- **Switching models.** Each user has a list of approved models and switches
+  with `!model NAME`, keeping the conversation. A model can name a fallback
+  that answers when it fails, and the answer says so. `!status`, and the
+  agent's `session_status` tool, report which model is answering.
 - An end-to-end test of all of the above against a fake model
   (`tests/slice.rs`).
 - A live check against a real model, run by hand or weekly on a self-hosted
@@ -72,7 +76,8 @@ Mattermost ─┴▶ gateway ──▶ session daemon (xshell) ──▶ model
   chosen directories is being designed in xshell.
 - Channels and group chats (only direct messages are answered), Discord,
   images and voice.
-- A model per user. Every user's conversation goes to the one `[model]`.
+- Separate models for subagents and for tool calls. Subagents are not
+  offered in chat yet, and in xshell a subagent runs on its parent's model.
 - Skills, and signature checks on them.
 - Memory search; only whole files are read.
 - Summarizing old conversation, except with an Anthropic model and
@@ -223,8 +228,66 @@ home = "telegram"
 ```
 
 To keep work and home apart, with separate memory and conversations,
-configure two users instead, one with each account. Note that every user's
-turns go to the same `[model]`.
+configure two users instead, one with each account. Each can then have its
+own list of models (see [Models](#models)).
+
+## Models
+
+One `[model]` section gives every user the same model. To offer several, name
+each in a `[models.NAME]` section, with the same settings as `[model]`, and
+list the ones users get:
+
+```toml
+default_models = ["claude", "local"]   # the first is where users start
+
+[models.claude]
+provider = "anthropic"
+model = "claude-sonnet-5-5"
+base_url = "https://api.anthropic.com"
+api_key_env = "ANTHROPIC_API_KEY"
+context_tokens = 200000
+fallback = "local"                     # answers when claude fails
+
+[models.claude.anthropic]
+effort = "medium"
+context_management = "compact"
+
+[models.local]
+provider = "ollama"
+model = "qwen3:8b"
+base_url = "http://127.0.0.1:11434"
+context_tokens = 32768
+
+[[users]]
+name = "rich-work"
+mattermost = "rich"
+models = ["local"]                     # replaces default_models for this user
+```
+
+In a chat, `!model` says which model is answering and which others the user
+may switch to, and `!model NAME` switches. (On Telegram `/model` works too;
+Mattermost keeps `/` for its own commands.) A switch keeps the conversation:
+the next message goes to the other model with the whole history. A model
+with a smaller context window sees less of it, and the reply to `!model`
+says so. A user's choice is kept across restarts, in `model-choices.json` in
+the state directory; if the configuration later takes the model away, the
+user is moved to the first on their list and told.
+
+**Fallback.** When a model fails before doing anything (the provider is
+down, or refuses the request, after xshell's own retries), its `fallback`
+answers instead, and the answer ends with a note such as "(answered by local:
+claude was unavailable)". The next message tries the user's own model again.
+A turn that had already asked for a tool is not tried again, since the tool
+may have done something. A fallback must be on the list of every user who
+has the model it backs up, so it never takes a conversation outside the
+approved models.
+
+**Status.** `!status` reports the model, the others available, and how much
+of the model's context window the conversation takes (an estimate, from
+xshell's own measure of the history; set `context_tokens` for a percentage).
+Every agent has the `session_status` tool, which returns the same as JSON,
+so it can answer "which model are you?" without the model's name in the
+system prompt. That keeps the prompt the same across a switch.
 
 ## Tools and who gets them
 

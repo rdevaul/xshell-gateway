@@ -7,13 +7,15 @@
 | Part | Where | What it does |
 |---|---|---|
 | Session daemon | `xshell_session::daemon::Daemon`, main thread | Runs agent turns, enforces each session's tools, stores conversations, owns the socket |
-| Providers | `src/memory.rs`, `src/schedule.rs`, `src/context.rs`, compiled into the daemon | The memory and schedule tools and the per-turn system prompt |
+| Providers | `src/memory.rs`, `src/schedule.rs`, `src/web.rs`, `src/models.rs`, `src/context.rs`, compiled into the daemon | The memory, schedule, web and `session_status` tools, and the per-turn system prompt |
 | Gateway | `src/gateway.rs`, its own thread and async runtime | Receives chat messages, gives each user a session, sends answers |
 | Scheduler | `src/scheduler.rs`, a task on the gateway's runtime | Checks the clock and queues heartbeats and due tasks |
 
-They share one value, the `Directory` (`src/directory.rs`): a map from the
-daemon's session ids to users. The gateway writes it when it opens a user's
-session; the providers read it when the daemon calls them.
+They share two values. The `Directory` (`src/directory.rs`) maps the
+daemon's session ids to users: the gateway writes it when it opens a user's
+session, and the providers read it when the daemon calls them. `Models`
+(`src/models.rs`) holds each user's chosen model and what their last turn
+did: the gateway writes it, and `session_status` reads it.
 
 The gateway is a thread and not a separate program for a reason. The xshell
 daemon refuses connections from processes it started, and requires a control
@@ -33,12 +35,15 @@ and a single process means one thing to start, stop and supervise.
    even when they are spelled the same.
 3. The message goes to that user's worker thread. A worker owns one
    connection to the daemon and handles one message at a time, so a user's
-   turns never overlap. Different users' workers run at the same time.
+   turns never overlap. Different users' workers run at the same time. A
+   command (`!model`, `!status`) is answered by the worker itself, in turn
+   with the user's other messages, and goes no further.
 4. On its first message the worker attaches the user's session, `chat-NAME`,
-   or creates it: durable, visible only on this host, limited to the memory
-   and schedule tools, with the user's memory directory as its working
-   directory.
-   It records the session id in the `Directory`.
+   or creates it: durable, visible only on this host, limited to the user's
+   tools, bound to the user's chosen model, with the user's memory directory
+   as its working directory. It records the session id in the `Directory`.
+   After a switch the worker rebinds the session to the new model with its
+   history, so the conversation carries on.
 5. The worker submits the message as an agent turn.
 6. The daemon calls `WorkspaceContext` for the turn's system prompt, then
    runs the turn. Memory tool calls go to `MemoryProvider`.
@@ -150,6 +155,10 @@ the context, and costs one full read on the next turn.
   the model anything. The user is told something went wrong.
 - **A turn fails or is cancelled:** the user gets the same generic message.
   The reason goes to the log, because it can quote paths or provider errors.
+- **A model fails before any tool was asked for:** xshell has rolled the turn
+  back, so the worker rebinds the session to the model's `fallback` and runs
+  the message again there, and the answer says which model wrote it. The
+  next turn rebinds to the user's own model (`gateway::Worker::turn`).
 - **The daemon connection breaks:** the worker drops it and reconnects on
   the user's next message. The session is durable, so the conversation is
   still there.

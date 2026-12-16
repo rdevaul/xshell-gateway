@@ -18,6 +18,7 @@ use xshell_core::ChatMessage;
 use xshell_gateway::config::{Config, Model, Shell, User, WebSearch};
 use xshell_gateway::directory::Directory;
 use xshell_gateway::gateway::{Gateway, Inbound, Job, Service, Transport};
+use xshell_gateway::models::Models;
 use xshell_gateway::schedule::{ScheduleStore, When};
 use xshell_session::{
     PersistenceMode, SessionClient, SessionCreation, SessionTools, ShellContainment, Visibility,
@@ -261,7 +262,7 @@ fn a_chat_message_becomes_a_turn_with_that_users_memory_and_tools() {
         workspace: workspace.clone(),
         state_directory: root.join("state"),
         xshell_config: Some(xshell_config),
-        model: Model {
+        model: Some(Model {
             profile_name: Some("fake".into()),
             provider: "openai".into(),
             model: "fake-model".into(),
@@ -271,7 +272,10 @@ fn a_chat_message_becomes_a_turn_with_that_users_memory_and_tools() {
             context_tokens: None,
             reserve_output_tokens: None,
             anthropic: Default::default(),
-        },
+            fallback: None,
+        }),
+        models: Default::default(),
+        default_models: None,
         telegram: None,
         mattermost: None,
         web_search: Some(WebSearch {
@@ -289,6 +293,7 @@ fn a_chat_message_becomes_a_turn_with_that_users_memory_and_tools() {
                 // Everything, including a shell.
                 tools: None,
                 shell: Some(Shell::Unrestricted),
+                models: None,
             },
             User {
                 name: "bob".into(),
@@ -299,6 +304,7 @@ fn a_chat_message_becomes_a_turn_with_that_users_memory_and_tools() {
                 // No web and no shell.
                 tools: Some(["memory", "schedule"].map(String::from).to_vec()),
                 shell: None,
+                models: None,
             },
         ],
     });
@@ -308,9 +314,15 @@ fn a_chat_message_becomes_a_turn_with_that_users_memory_and_tools() {
     // The same wiring `sybild run` uses, with a fake chat service.
     let directory = Arc::new(Directory::default());
     let store = Arc::new(ScheduleStore::new(&config.workspace));
+    let models = Arc::new(Models::load(Arc::clone(&config)));
     let daemon = {
-        let daemon =
-            xshell_gateway::daemon(&config, Arc::clone(&directory), Arc::clone(&store)).unwrap();
+        let daemon = xshell_gateway::daemon(
+            &config,
+            Arc::clone(&directory),
+            Arc::clone(&store),
+            Arc::clone(&models),
+        )
+        .unwrap();
         let arguments = xshell_gateway::daemon_arguments(&config);
         thread::spawn(move || daemon.run_with_args(arguments))
     };
@@ -330,6 +342,7 @@ fn a_chat_message_becomes_a_turn_with_that_users_memory_and_tools() {
         Arc::clone(&config),
         directory,
         store,
+        models,
         [chat as Arc<dyn Transport>, work as Arc<dyn Transport>],
     )
     .unwrap();
@@ -388,6 +401,7 @@ fn a_chat_message_becomes_a_turn_with_that_users_memory_and_tools() {
                 "schedule_add",
                 "schedule_list",
                 "schedule_remove",
+                "session_status",
                 "web_search"
             ]
         );
@@ -418,7 +432,7 @@ fn a_chat_message_becomes_a_turn_with_that_users_memory_and_tools() {
         client
             .create(SessionCreation {
                 name: "chat-bob".into(),
-                model: config.model.binding(),
+                model: config.model_named("default").unwrap().binding(),
                 cwd: workspace.join("memory/personal/bob"),
                 persistence: PersistenceMode::Durable,
                 visibility: Visibility::HostOnly,
@@ -444,7 +458,7 @@ fn a_chat_message_becomes_a_turn_with_that_users_memory_and_tools() {
         assert!(!requests[2].to_string().contains("I like tea"));
         // The replaced session has today's tools and its old conversation.
         // Bob's are the memory and schedule tools only.
-        assert_eq!(offered_tools(&requests[2]).len(), 6);
+        assert_eq!(offered_tools(&requests[2]).len(), 7);
         assert!(!offered_tools(&requests[2]).contains(&"web_search"));
         assert!(!offered_tools(&requests[2]).contains(&"run_shell"));
         assert!(!system_prompt(&requests[2]).contains("web_search"));
