@@ -256,11 +256,15 @@ impl Mattermost {
     /// Connect, and return what was posted to the configured users' direct
     /// channels since the last connection.
     async fn connect(&self, receiving: &mut Receiving) -> Result<Vec<Inbound>> {
+        // Taken before connecting: a post the server stamps while the
+        // socket is being opened is then later than this, so a reconnect
+        // fetches it rather than skipping it.
+        let connecting = chrono::Utc::now().timestamp_millis();
         self.look_up_accounts().await?;
         let socket = self.open_socket().await?;
         let mut missed = Vec::new();
         match receiving.since {
-            None => receiving.since = Some(chrono::Utc::now().timestamp_millis()),
+            None => receiving.since = Some(connecting),
             Some(since) => {
                 let channels: Vec<String> = self.accounts().directs.values().cloned().collect();
                 let mut posts = Vec::new();
