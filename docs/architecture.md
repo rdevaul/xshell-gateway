@@ -47,7 +47,13 @@ and a single process means one thing to start, stop and supervise.
    the model names for its subagents (`Config::binding`), and the daemon
    builds a `delegate_task` subagent's model from it, held to the same
    credential routes as the session's own.
-5. The worker submits the message as an agent turn.
+5. The worker submits the message as an agent turn. A message's files come
+   as `Attachment`s, which the transport only describes. When the model
+   takes images (`vision`), the worker fetches each image from its
+   transport (`Transport::fetch`) and uploads it to the session with
+   `SessionClient::upload_image`, and the turn carries the references. A
+   fallback reuses them. A model without `vision` gets a note instead, and
+   nothing is fetched.
 6. The daemon calls `WorkspaceContext` for the turn's system prompt, then
    runs the turn. Memory tool calls go to `MemoryProvider`.
 7. While the turn runs, the worker keeps a typing indicator up in the chat.
@@ -171,6 +177,6 @@ the context, and costs one full read on the next turn.
 ## Next
 
 In rough order: a shell confined to chosen directories (in xshell), fetching
-web pages, skills with signature checks, Discord, images, memory search, per-user time zones, and summarizing
+web pages, skills with signature checks, Discord, files other than images, memory search, per-user time zones, and summarizing
 compaction in xshell for models other than Anthropic's, which compact on the server
 (`context_management = "compact"`).

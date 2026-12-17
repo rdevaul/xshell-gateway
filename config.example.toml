@@ -22,6 +22,7 @@ model = "qwen3:8b"
 base_url = "http://127.0.0.1:11434"
 # api_key_env = "OPENROUTER_API_KEY"
 # context_tokens = 32768
+# vision = true             # the model takes images sent in chat
 
 # For an Anthropic model, use provider = "anthropic" and add a
 # [model.anthropic] table. Its names are those of an xshell model profile.

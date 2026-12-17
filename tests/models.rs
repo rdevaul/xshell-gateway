@@ -284,6 +284,7 @@ models = ["solo"]
                 sender: sender.to_string(),
                 chat: sender.to_string(),
                 text: text.into(),
+                attachments: Vec::new(),
             })
             .unwrap();
         let (chat, reply) = replies.recv_timeout(REPLY_TIMEOUT).expect("no reply");

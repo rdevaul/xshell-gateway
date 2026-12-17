@@ -4,10 +4,15 @@
 //! chats are handled; a message in a group is ignored, because a group
 //! would mix several people into one user's memory.
 //!
+//! A photo, or a file sent as a document, comes with the message as an
+//! [`Attachment`]; its caption is the message's text. The photos of an
+//! album arrive as separate messages, and those that arrive together are
+//! put back into one.
+//!
 //! The bot token is part of every request URL, so errors are reported
 //! without their URL.
 
-use crate::gateway::{Inbound, Service, Transport, chunks};
+use crate::gateway::{Attachment, Inbound, Service, Transport, chunks};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -22,7 +27,10 @@ const POLL_SECONDS: u64 = 25;
 
 pub struct Telegram {
     client: reqwest::Client,
+    /// `API/botTOKEN`, for methods.
     base: String,
+    /// `API/file/botTOKEN`, for downloading files.
+    files: String,
     /// The next update to ask for: one past the last update seen.
     offset: AtomicI64,
 }
@@ -45,9 +53,11 @@ impl Telegram {
             .timeout(Duration::from_secs(POLL_SECONDS + 15))
             .build()
             .context("cannot build the HTTP client")?;
+        let api = api.trim_end_matches('/');
         Ok(Self {
             client,
-            base: format!("{}/bot{token}", api.trim_end_matches('/')),
+            base: format!("{api}/bot{token}"),
+            files: format!("{api}/file/bot{token}"),
             offset: AtomicI64::new(0),
         })
     }
@@ -102,16 +112,35 @@ impl Transport for Telegram {
                 }),
             )
             .await?;
-        let mut messages = Vec::new();
-        for update in updates {
+        for update in &updates {
             // Acknowledge every update, handled or not, so none repeats.
             self.offset
                 .fetch_max(update.update_id + 1, Ordering::AcqRel);
-            if let Some(inbound) = update.message.and_then(Message::into_inbound) {
-                messages.push(inbound);
-            }
         }
-        Ok(messages)
+        Ok(messages(updates))
+    }
+
+    async fn fetch(&self, attachment: &Attachment, limit: u64) -> Result<Vec<u8>> {
+        let file: File = self
+            .call("getFile", json!({"file_id": attachment.id}))
+            .await?;
+        if file.file_size.is_some_and(|size| size > limit) {
+            bail!("the file is larger than {limit} bytes");
+        }
+        let path = file
+            .file_path
+            .context("Telegram gave no path to download the file from")?;
+        let mut response = self
+            .client
+            .get(format!("{}/{path}", self.files))
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)
+            .context("cannot download the file from Telegram")?
+            .error_for_status()
+            .map_err(reqwest::Error::without_url)
+            .context("Telegram refused the file download")?;
+        crate::gateway::read_bounded(&mut response, limit).await
     }
 
     async fn send(&self, chat: &str, text: &str) -> Result<()> {
@@ -150,11 +179,63 @@ struct Update {
     message: Option<Message>,
 }
 
+/// The messages in `updates`, with the photos of an album that arrived
+/// together as one message.
+fn messages(updates: Vec<Update>) -> Vec<Inbound> {
+    let mut messages: Vec<(Option<String>, Inbound)> = Vec::new();
+    for message in updates.into_iter().filter_map(|update| update.message) {
+        let group = message.media_group_id.clone();
+        let Some(inbound) = message.into_inbound() else {
+            continue;
+        };
+        if let Some((Some(previous), album)) = messages.last_mut()
+            && group.as_ref() == Some(previous)
+            && album.chat == inbound.chat
+        {
+            if album.text.is_empty() {
+                album.text = inbound.text;
+            }
+            album.attachments.extend(inbound.attachments);
+            continue;
+        }
+        messages.push((group, inbound));
+    }
+    messages.into_iter().map(|(_, inbound)| inbound).collect()
+}
+
 #[derive(Deserialize)]
 struct Message {
     from: Option<Account>,
     chat: Chat,
     text: Option<String>,
+    /// A photo's or a document's text.
+    caption: Option<String>,
+    /// The sizes a photo is offered in, smallest first.
+    #[serde(default)]
+    photo: Vec<PhotoSize>,
+    document: Option<Document>,
+    /// The album a photo belongs to.
+    media_group_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PhotoSize {
+    file_id: String,
+    file_size: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct Document {
+    file_id: String,
+    file_name: Option<String>,
+    mime_type: Option<String>,
+    file_size: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct File {
+    file_path: Option<String>,
+    file_size: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -170,17 +251,53 @@ struct Chat {
 }
 
 impl Message {
-    /// A text message from a person in a private chat; anything else is
-    /// not handled.
+    /// A message from a person in a private chat with text, a photo or a
+    /// file; anything else is not handled.
     fn into_inbound(self) -> Option<Inbound> {
         if self.chat.kind != "private" {
+            return None;
+        }
+        let mut attachments = Vec::new();
+        // The largest size the gateway would pass on, else the smallest.
+        let photo = self
+            .photo
+            .iter()
+            .rev()
+            .find(|size| {
+                size.file_size
+                    .is_none_or(|bytes| bytes <= crate::gateway::MAX_IMAGE_BYTES)
+            })
+            .or(self.photo.first());
+        if let Some(photo) = photo {
+            attachments.push(Attachment {
+                id: photo.file_id.clone(),
+                name: "photo.jpg".into(),
+                mime: Some("image/jpeg".into()),
+                size: photo.file_size,
+            });
+        }
+        if let Some(document) = self.document {
+            attachments.push(Attachment {
+                id: document.file_id,
+                name: document.file_name.unwrap_or_else(|| "file".into()),
+                mime: document.mime_type,
+                size: document.file_size,
+            });
+        }
+        let text = self
+            .text
+            .or(self.caption)
+            .filter(|text| !text.trim().is_empty())
+            .unwrap_or_default();
+        if text.is_empty() && attachments.is_empty() {
             return None;
         }
         Some(Inbound {
             service: Service::Telegram,
             sender: self.from?.id.to_string(),
             chat: self.chat.id.to_string(),
-            text: self.text.filter(|text| !text.trim().is_empty())?,
+            text,
+            attachments,
         })
     }
 }
@@ -190,11 +307,7 @@ mod tests {
     use super::*;
 
     fn updates(source: serde_json::Value) -> Vec<Inbound> {
-        serde_json::from_value::<Vec<Update>>(source)
-            .unwrap()
-            .into_iter()
-            .filter_map(|update| update.message.and_then(Message::into_inbound))
-            .collect()
+        messages(serde_json::from_value::<Vec<Update>>(source).unwrap())
     }
 
     #[test]
@@ -203,24 +316,64 @@ mod tests {
             {"update_id": 1, "message": {
                 "message_id": 5, "from": {"id": 42, "is_bot": false},
                 "chat": {"id": 42, "type": "private"}, "text": "hello"}},
-            // A group chat, a photo with no text, and a channel post with no sender.
+            // A group chat, a sticker with no text, and a channel post with
+            // no sender.
             {"update_id": 2, "message": {
                 "from": {"id": 42}, "chat": {"id": -100, "type": "group"}, "text": "hi all"}},
             {"update_id": 3, "message": {
-                "from": {"id": 42}, "chat": {"id": 42, "type": "private"}}},
+                "from": {"id": 42}, "chat": {"id": 42, "type": "private"},
+                "sticker": {"file_id": "s"}}},
             {"update_id": 4, "message": {
                 "chat": {"id": 42, "type": "private"}, "text": "anonymous"}},
             {"update_id": 5},
         ]));
         assert_eq!(
             messages,
-            [Inbound {
-                service: Service::Telegram,
-                sender: "42".into(),
-                chat: "42".into(),
-                text: "hello".into()
-            }]
+            [Inbound::text(Service::Telegram, "42", "42", "hello")]
         );
+    }
+
+    #[test]
+    fn photos_and_files_come_with_the_message_and_an_album_is_one_message() {
+        let private = json!({"id": 42, "type": "private"});
+        let messages = updates(json!([
+            // A photo with a caption: the largest size within the limit.
+            {"update_id": 1, "message": {"from": {"id": 42}, "chat": private,
+                "caption": "what is this?",
+                "photo": [
+                    {"file_id": "small", "file_size": 1000},
+                    {"file_id": "large", "file_size": 90000},
+                    {"file_id": "huge", "file_size": 999_000_000_u64}]}},
+            // An album of two, the caption on the second.
+            {"update_id": 2, "message": {"from": {"id": 42}, "chat": private,
+                "media_group_id": "g", "photo": [{"file_id": "a1"}]}},
+            {"update_id": 3, "message": {"from": {"id": 42}, "chat": private,
+                "media_group_id": "g", "caption": "both",
+                "photo": [{"file_id": "a2"}]}},
+            // A file, without a caption.
+            {"update_id": 4, "message": {"from": {"id": 42}, "chat": private,
+                "document": {"file_id": "d", "file_name": "plan.pdf",
+                    "mime_type": "application/pdf", "file_size": 5}}},
+        ]));
+        let ids = |message: &Inbound| -> Vec<String> {
+            message
+                .attachments
+                .iter()
+                .map(|file| file.id.clone())
+                .collect()
+        };
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[0].text, "what is this?");
+        assert_eq!(ids(&messages[0]), ["large"]);
+        assert_eq!(
+            messages[0].attachments[0].mime.as_deref(),
+            Some("image/jpeg")
+        );
+        assert_eq!(messages[1].text, "both");
+        assert_eq!(ids(&messages[1]), ["a1", "a2"]);
+        assert_eq!(messages[2].text, "");
+        assert_eq!(messages[2].attachments[0].name, "plan.pdf");
+        assert!(!messages[2].attachments[0].may_be_image());
     }
 
     #[test]
