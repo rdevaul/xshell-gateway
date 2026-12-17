@@ -3,13 +3,16 @@
 //! Each call arrives with the daemon's session id. The user is looked up in
 //! the [`Directory`], never taken from the model's arguments, so an agent
 //! cannot name another user. A user's agent can read and write that user's
-//! memory and read the shared memory; nothing here writes shared memory.
+//! memory and read the shared memory. Only the agents of users the
+//! configuration gives `shared_memory = "write"` can change shared memory:
+//! every user's conversations see it.
 
 use crate::directory::Directory;
 use crate::workspace::{Scope, Workspace};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use serde_json::{Map, Value, json};
+use std::collections::HashSet;
 use std::sync::Arc;
 use xshell_core::ToolDefinition;
 use xshell_execution::{ProvidedTool, ToolAccess, ToolApproval, ToolContext, ToolProvider};
@@ -24,13 +27,20 @@ const MAX_READ_BYTES: usize = 60 * 1024;
 pub struct MemoryProvider {
     workspace: Workspace,
     directory: Arc<Directory>,
+    /// The users whose agents may write the shared memory.
+    shared_writers: Arc<HashSet<String>>,
 }
 
 impl MemoryProvider {
-    pub fn new(workspace: Workspace, directory: Arc<Directory>) -> Self {
+    pub fn new(
+        workspace: Workspace,
+        directory: Arc<Directory>,
+        shared_writers: HashSet<String>,
+    ) -> Self {
         Self {
             workspace,
             directory,
+            shared_writers: Arc::new(shared_writers),
         }
     }
 }
@@ -89,6 +99,12 @@ have it. Appends by default. Keep MEMORY.md short and put longer notes in topic 
                     parameters: json!({
                         "type": "object",
                         "properties": {
+                            "scope": {
+                                "type": "string",
+                                "enum": ["personal", "shared"],
+                                "description": "personal (default): this user's own memory. \
+                    shared: the memory every user's conversations see, for users allowed to change it"
+                            },
                             "path": path,
                             "content": {"type": "string", "description": "Markdown to save"},
                             "mode": {
@@ -116,16 +132,20 @@ have it. Appends by default. Keep MEMORY.md short and put longer notes in topic 
             .context("this session has no user, so it has no memory")?;
         let workspace = self.workspace.clone();
         let tool = tool.to_owned();
+        let writes_shared = self.shared_writers.contains(&user);
         // File access is blocking; keep it off the turn's async runtime.
-        tokio::task::spawn_blocking(move || run(&workspace, &user, &tool, &context.arguments))
-            .await
-            .context("the memory tool stopped unexpectedly")?
+        tokio::task::spawn_blocking(move || {
+            run(&workspace, &user, writes_shared, &tool, &context.arguments)
+        })
+        .await
+        .context("the memory tool stopped unexpectedly")?
     }
 }
 
 fn run(
     workspace: &Workspace,
     user: &str,
+    writes_shared: bool,
     tool: &str,
     arguments: &Map<String, Value>,
 ) -> Result<String> {
@@ -155,7 +175,14 @@ fn run(
                 Some("replace") => false,
                 Some(other) => bail!("\"mode\" must be \"append\" or \"replace\", not {other:?}"),
             };
-            let size = workspace.write_memory(Scope::Personal(user), path, content, append)?;
+            let scope = scope(arguments, user)?;
+            if scope == Scope::Shared && !writes_shared {
+                bail!(
+                    "{user} may not change the shared memory; save it to their own memory and \
+say that it should be shared"
+                );
+            }
+            let size = workspace.write_memory(scope, path, content, append)?;
             Ok(format!("saved; {path} is now {size} bytes"))
         }
         other => bail!("unknown memory tool {other}"),
@@ -202,7 +229,11 @@ mod tests {
         let directory = Arc::new(Directory::default());
         directory.register("session-alice", "alice");
         directory.register("session-bob", "bob");
-        let provider = MemoryProvider::new(Workspace::new(temporary.path().to_owned()), directory);
+        let provider = MemoryProvider::new(
+            Workspace::new(temporary.path().to_owned()),
+            directory,
+            HashSet::from(["bob".to_owned()]),
+        );
         (temporary, provider)
     }
 
@@ -239,6 +270,54 @@ mod tests {
             .unwrap();
         let names: Vec<_> = registry.tools().iter().map(|tool| tool.name()).collect();
         assert_eq!(names, TOOL_NAMES);
+    }
+
+    #[tokio::test]
+    async fn only_users_allowed_to_change_the_shared_memory_can_write_it() {
+        let (temporary, provider) = provider();
+        let shared = json!({"scope": "shared", "path": "sops/bins.md", "content": "Tuesday"});
+        // Alice may read the shared memory, not change it.
+        let refused = call(&provider, "session-alice", "memory_write", shared.clone())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("may not change the shared memory"),
+            "{refused}"
+        );
+        assert!(!temporary.path().join("memory/shared/sops/bins.md").exists());
+        // Bob may.
+        let saved = call(&provider, "session-bob", "memory_write", shared)
+            .await
+            .unwrap();
+        assert!(saved.starts_with("saved; sops/bins.md"), "{saved}");
+        assert_eq!(
+            call(
+                &provider,
+                "session-alice",
+                "memory_read",
+                json!({"scope": "shared", "path": "sops/bins.md"})
+            )
+            .await
+            .unwrap(),
+            "Tuesday\n"
+        );
+        // Without a scope, a write is still to the writer's own memory.
+        call(
+            &provider,
+            "session-bob",
+            "memory_write",
+            json!({"content": "likes coffee"}),
+        )
+        .await
+        .unwrap();
+        assert!(
+            temporary
+                .path()
+                .join("memory/personal/bob/MEMORY.md")
+                .exists()
+        );
+        assert!(!temporary.path().join("memory/shared/MEMORY.md").exists());
     }
 
     #[tokio::test]
@@ -306,7 +385,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shared_memory_is_readable_but_not_writable() {
+    async fn shared_memory_is_readable_by_everyone() {
         let (temporary, provider) = provider();
         let shared = temporary.path().join("memory/shared");
         std::fs::create_dir_all(&shared).unwrap();
@@ -322,15 +401,17 @@ mod tests {
             .unwrap(),
             "bins go out on Tuesday\n"
         );
-        // memory_write takes no scope: with one, it still writes Bob's own.
-        call(
-            &provider,
-            "session-bob",
-            "memory_write",
-            json!({"content": "mine", "scope": "shared"}),
-        )
-        .await
-        .unwrap();
+        // Alice may not change it: the write is refused, not redirected.
+        assert!(
+            call(
+                &provider,
+                "session-alice",
+                "memory_write",
+                json!({"content": "mine", "scope": "shared"}),
+            )
+            .await
+            .is_err()
+        );
         assert_eq!(
             std::fs::read_to_string(shared.join("MEMORY.md")).unwrap(),
             "bins go out on Tuesday\n"

@@ -264,6 +264,19 @@ pub struct User {
     /// skills turned on in `xshell_config`. None when absent.
     #[serde(default)]
     pub skills: Option<Vec<String>>,
+    /// `"write"` lets this user's agent change the shared memory, which
+    /// every user's conversations see. Absent or `"read"`: it can only read
+    /// it.
+    #[serde(default)]
+    pub shared_memory: Option<SharedMemory>,
+}
+
+/// What a user's agent may do with the shared memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SharedMemory {
+    Read,
+    Write,
 }
 
 /// Most skills one user may have: the session daemon's limit.
@@ -620,6 +633,12 @@ so that the session daemon runs their commands without asking",
             );
         }
         Ok(())
+    }
+
+    /// Whether `user`'s agent may write the shared memory.
+    pub fn writes_shared_memory(&self, user: &str) -> bool {
+        self.user(user)
+            .is_some_and(|user| user.shared_memory == Some(SharedMemory::Write))
     }
 
     /// The skills `user`'s agent should have, in the order configured.

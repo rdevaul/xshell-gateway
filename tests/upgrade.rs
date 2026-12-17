@@ -179,6 +179,7 @@ fn upgrade_from(fixture: &str) {
                 shell: Some(Shell::Unrestricted),
                 models: None,
                 skills: None,
+                shared_memory: None,
             },
             User {
                 name: "bob".into(),
@@ -189,6 +190,7 @@ fn upgrade_from(fixture: &str) {
                 shell: None,
                 models: None,
                 skills: None,
+                shared_memory: None,
             },
         ],
     });

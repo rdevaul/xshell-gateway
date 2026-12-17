@@ -44,7 +44,8 @@ Mattermost ─┴▶ gateway ──▶ session daemon (xshell) ──▶ model
   accounts that are not configured users are refused.
 - One conversation per user, kept across restarts.
 - `memory_read`, `memory_list` and `memory_write` on a per-user memory tree,
-  plus read-only shared memory.
+  plus shared memory, which every user's agent reads and only the users
+  given `shared_memory = "write"` can change.
 - Identity and memory in every turn's system prompt, and the local time on
   every message.
 - **Scheduled tasks.** Ask the assistant to remind you of something or to do

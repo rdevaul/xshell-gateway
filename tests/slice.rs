@@ -299,6 +299,7 @@ fn a_chat_message_becomes_a_turn_with_that_users_memory_and_tools() {
                 shell: Some(Shell::Unrestricted),
                 models: None,
                 skills: None,
+                shared_memory: None,
             },
             User {
                 name: "bob".into(),
@@ -311,6 +312,7 @@ fn a_chat_message_becomes_a_turn_with_that_users_memory_and_tools() {
                 shell: None,
                 models: None,
                 skills: None,
+                shared_memory: None,
             },
         ],
     });
