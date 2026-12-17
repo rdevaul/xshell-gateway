@@ -156,6 +156,7 @@ mod tests {
                     tools: None,
                     shell: None,
                     models: None,
+                    skills: None,
                 })
                 .to_vec(),
         }

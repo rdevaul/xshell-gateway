@@ -55,6 +55,7 @@ fn main() -> Result<()> {
 
 fn run(config: Config) -> Result<()> {
     config.check_shell_ceiling()?;
+    config.check_skills()?;
     let config = Arc::new(config);
     let directory = Arc::new(Directory::default());
     let store = Arc::new(ScheduleStore::new(&config.workspace));
@@ -222,8 +223,15 @@ fn check(config: &Config) -> Result<()> {
                 None => "",
             }
         );
+        let skills = config.skills_for(&user.name);
+        if !skills.is_empty() {
+            println!("    skills: {}", skills.join(", "));
+        }
     }
     if let Err(problem) = config.check_shell_ceiling() {
+        println!("PROBLEM: {problem:#}");
+    }
+    if let Err(problem) = config.check_skills() {
         println!("PROBLEM: {problem:#}");
     }
     Ok(())

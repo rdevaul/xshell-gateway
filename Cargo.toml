@@ -24,16 +24,17 @@ serde_json = "1.0"
 tokio = { version = "1.47", features = ["macros", "rt-multi-thread", "sync", "time"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-native-roots"] }
 toml = "1.1"
-xshell-adapters = { git = "https://github.com/rdevaul/xshell", branch = "main" }
-xshell-core = { git = "https://github.com/rdevaul/xshell", branch = "main" }
-xshell-execution = { git = "https://github.com/rdevaul/xshell", branch = "main" }
-xshell-session = { git = "https://github.com/rdevaul/xshell", branch = "main" }
+xshell-adapters = { git = "https://github.com/rdevaul/xshell", branch = "feat/skill-sessions" }
+xshell-core = { git = "https://github.com/rdevaul/xshell", branch = "feat/skill-sessions" }
+xshell-execution = { git = "https://github.com/rdevaul/xshell", branch = "feat/skill-sessions" }
+xshell-session = { git = "https://github.com/rdevaul/xshell", branch = "feat/skill-sessions" }
 
 [dev-dependencies]
 libc = "0.2"
 tempfile = "3.21"
 tokio = { version = "1.47", features = ["io-util", "net", "macros", "rt-multi-thread"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+xshell-skills = { git = "https://github.com/rdevaul/xshell", branch = "feat/skill-sessions" }
 
 [lints.clippy]
 undocumented_unsafe_blocks = "warn"

@@ -178,6 +178,7 @@ fn upgrade_from(fixture: &str) {
                 tools: None,
                 shell: Some(Shell::Unrestricted),
                 models: None,
+                skills: None,
             },
             User {
                 name: "bob".into(),
@@ -187,6 +188,7 @@ fn upgrade_from(fixture: &str) {
                 tools: Some(vec!["memory".into()]),
                 shell: None,
                 models: None,
+                skills: None,
             },
         ],
     });
