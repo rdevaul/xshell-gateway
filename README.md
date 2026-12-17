@@ -44,7 +44,8 @@ Mattermost ─┴▶ gateway ──▶ session daemon (xshell) ──▶ model
   accounts that are not configured users are refused.
 - One conversation per user, kept across restarts.
 - `memory_read`, `memory_list` and `memory_write` on a per-user memory tree,
-  plus read-only shared memory.
+  plus shared memory, which every user's agent reads and only the users
+  given `shared_memory = "write"` can change.
 - Identity and memory in every turn's system prompt, and the local time on
   every message.
 - **Scheduled tasks.** Ask the assistant to remind you of something or to do
@@ -65,6 +66,10 @@ Mattermost ─┴▶ gateway ──▶ session daemon (xshell) ──▶ model
   which can run on a model of its own, and on another again when it may act.
 - **Images.** A photo or image file sent in chat goes to the model, when
   it is one that takes images.
+- **Skills.** Each user can have signed skills: instructions, and sometimes
+  scripts, for one kind of task. The agent sees which it has and reads one
+  when a task calls for it. Only skills the operator installed and signed
+  by someone they trust are used (see [Skills](#skills)).
 - An end-to-end test of all of the above against a fake model
   (`tests/slice.rs`).
 - A live check against a real model, run by hand or weekly on a self-hosted
@@ -80,7 +85,6 @@ Mattermost ─┴▶ gateway ──▶ session daemon (xshell) ──▶ model
   chosen directories is being designed in xshell.
 - Channels and group chats (only direct messages are answered), Discord,
   and voice. Files other than images are not passed on.
-- Skills, and signature checks on them.
 - Memory search; only whole files are read.
 - Summarizing old conversation, except with an Anthropic model and
   `context_management = "compact"`. Otherwise xshell drops the oldest turns
@@ -460,6 +464,58 @@ the xshell configuration apply to an unrestricted shell:
   for running the service and verifying a log. If the audit service runs
   under the same account as `sybild`, a command could tamper with the log
   files; run it under its own account for a log the agent cannot alter.
+
+### Skills
+
+A skill is a directory with a `SKILL.md` of instructions and whatever files
+it refers to, signed with [skill-signer](https://github.com/rdevaul/skill-signer).
+xshell keeps installed skills and checks every file against its signature
+whenever it is read ([xshell's design](https://github.com/rdevaul/xshell/blob/main/docs/signed-skills.md)).
+A signature says who published a skill and that it has not changed since,
+not that it is safe to follow: trust signers as you would trust code they
+send you.
+
+Turn skills on in the xshell configuration, naming who may sign them:
+
+```toml
+# xshell.toml
+[session_fabric.skills]
+enabled = true
+allowed_signers = "/srv/sybil/skill_signers"   # OpenSSH allowed_signers format
+# revoked_keys = "/srv/sybil/skill_revoked"
+# allow_scripts_uncontained = true             # see below
+```
+
+Install each skill into the running `sybild` with xshell's CLI, which shows
+who signed it and what it holds before asking:
+
+```sh
+xshell skills --socket /srv/sybil/state/xshelld.sock install ./yapcad
+xshell skills --socket /srv/sybil/state/xshelld.sock list
+```
+
+and give it to users by name:
+
+```toml
+[[users]]
+name = "alice"
+skills = ["yapcad", "print-farm"]
+```
+
+The agent's system prompt lists its skills by name and signed description,
+and it reads one with `skill_read` when a task calls for it. Subagents can
+read skills too. A skill that is not installed is left out, with a warning
+in the log, and `sybild check` shows each user's skills. A session keeps the
+versions it started with; when you install a newer version, or change a
+user's list, the user's next session gets the change and keeps the
+conversation.
+
+**Skills with scripts.** A skill's scripts are run with `run_shell`, so they
+matter only to a user with a shell. Until xshell can confine a shell, a user
+with `shell = "unrestricted"` can have a skill with scripts only if
+`allow_scripts_uncontained = true`: the scripts then run with that shell's
+full authority, which the user already has. Users without a shell can have
+any skill; they read its instructions, and nothing runs its scripts.
 
 ## Scheduled tasks and heartbeats
 

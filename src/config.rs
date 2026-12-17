@@ -259,7 +259,28 @@ pub struct User {
     /// the first is where their conversation starts.
     #[serde(default)]
     pub models: Option<Vec<String>>,
+    /// The signed skills this user's agent may use, by name. Each must be
+    /// installed in the session daemon (`xshell skills install`), with
+    /// skills turned on in `xshell_config`. None when absent.
+    #[serde(default)]
+    pub skills: Option<Vec<String>>,
+    /// `"write"` lets this user's agent change the shared memory, which
+    /// every user's conversations see. Absent or `"read"`: it can only read
+    /// it.
+    #[serde(default)]
+    pub shared_memory: Option<SharedMemory>,
 }
+
+/// What a user's agent may do with the shared memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SharedMemory {
+    Read,
+    Write,
+}
+
+/// Most skills one user may have: the session daemon's limit.
+pub const MAX_USER_SKILLS: usize = 64;
 
 /// The name `[model]` is known by.
 pub const DEFAULT_MODEL_NAME: &str = "default";
@@ -334,6 +355,24 @@ schedule, web and subagents{}",
                         "user {:?} has the web tool group, but there is no [web_search] section",
                         user.name
                     );
+                }
+            }
+        }
+        for user in &self.users {
+            let skills = user.skills.as_deref().unwrap_or_default();
+            if skills.len() > MAX_USER_SKILLS {
+                bail!(
+                    "user {:?} has {} skills; at most {MAX_USER_SKILLS} are allowed",
+                    user.name,
+                    skills.len()
+                );
+            }
+            let mut seen = HashSet::new();
+            for skill in skills {
+                validate_skill_name(skill)
+                    .with_context(|| format!("user {:?} has a bad skill name", user.name))?;
+                if !seen.insert(skill.as_str()) {
+                    bail!("user {:?} lists skill {skill:?} twice", user.name);
                 }
             }
         }
@@ -596,6 +635,57 @@ so that the session daemon runs their commands without asking",
         Ok(())
     }
 
+    /// Whether `user`'s agent may write the shared memory.
+    pub fn writes_shared_memory(&self, user: &str) -> bool {
+        self.user(user)
+            .is_some_and(|user| user.shared_memory == Some(SharedMemory::Write))
+    }
+
+    /// The skills `user`'s agent should have, in the order configured.
+    pub fn skills_for(&self, user: &str) -> Vec<String> {
+        self.user(user)
+            .and_then(|user| user.skills.clone())
+            .unwrap_or_default()
+    }
+
+    /// Check that skills are on in the embedded daemon when any user is
+    /// given one. Without `[session_fabric.skills]` in `xshell_config`,
+    /// every session would quietly go without its skills.
+    pub fn check_skills(&self) -> Result<()> {
+        let Some(user) = self.users.iter().find(|user| {
+            user.skills
+                .as_ref()
+                .is_some_and(|skills| !skills.is_empty())
+        }) else {
+            return Ok(());
+        };
+        let enabled = match &self.xshell_config {
+            Some(path) => {
+                let source = std::fs::read_to_string(path)
+                    .with_context(|| format!("cannot read xshell_config {}", path.display()))?;
+                let parsed: toml::Table = toml::from_str(&source)
+                    .with_context(|| format!("invalid xshell_config {}", path.display()))?;
+                parsed
+                    .get("session_fabric")
+                    .and_then(|fabric| fabric.get("skills"))
+                    .and_then(|skills| skills.get("enabled"))
+                    .and_then(toml::Value::as_bool)
+                    .unwrap_or(false)
+            }
+            None => false,
+        };
+        if !enabled {
+            bail!(
+                "user {:?} has skills, which need the xshell configuration (xshell_config) to \
+contain\n\n    [session_fabric.skills]\n    enabled = true\n    allowed_signers = \"PATH\"\n\n\
+naming who may sign them; install each skill with `xshell skills --socket {} install DIR`",
+                user.name,
+                self.socket().display()
+            );
+        }
+        Ok(())
+    }
+
     pub fn user(&self, name: &str) -> Option<&User> {
         self.users.iter().find(|user| user.name == name)
     }
@@ -664,6 +754,22 @@ fn validate_model_name(name: &str) -> Result<()> {
         bail!(
             "model name {name:?} must be 1 to 32 characters of a-z, 0-9, ., _ and -, starting \
 with a letter or digit"
+        );
+    }
+    Ok(())
+}
+
+/// A skill's name, as the signed manifest has it: 1–64 characters of
+/// a-z, 0-9, `-` and `_`, starting with a letter.
+fn validate_skill_name(name: &str) -> Result<()> {
+    let mut bytes = name.bytes();
+    let valid = name.len() <= 64
+        && bytes.next().is_some_and(|b| b.is_ascii_lowercase())
+        && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
+    if !valid {
+        bail!(
+            "{name:?} is not a skill name: 1-64 characters of a-z, 0-9, '-' and '_', starting \
+with a letter"
         );
     }
     Ok(())
@@ -799,6 +905,58 @@ tools = [\"memory\"]\n",
             "{error:#}"
         );
         assert!(with_users("[[users]]\nname = \"a\"\nshell = \"sudo\"\n").is_err());
+    }
+
+    #[test]
+    fn skills_need_good_names_and_the_daemon_s_skills_turned_on() {
+        let temporary = tempfile::TempDir::new().unwrap();
+        let xshell = temporary.path().join("xshell.toml");
+        let config = |skills: &str, xshell_config: Option<&std::path::Path>| -> Config {
+            let extra = xshell_config
+                .map(|path| format!("xshell_config = \"{}\"\n", path.display()))
+                .unwrap_or_default();
+            toml::from_str(&format!(
+                "workspace = \"/w\"\nstate_directory = \"/s\"\n{extra}[model]\n\
+provider = \"p\"\nmodel = \"m\"\nbase_url = \"u\"\n[[users]]\nname = \"rich\"\n{skills}"
+            ))
+            .unwrap()
+        };
+        for (skills, problem) in [
+            ("skills = [\"Yapcad\"]", "not a skill name"),
+            ("skills = [\"../x\"]", "not a skill name"),
+            ("skills = [\"yapcad\", \"yapcad\"]", "twice"),
+        ] {
+            let error = config(skills, None).validate().unwrap_err();
+            assert!(
+                format!("{error:#}").contains(problem),
+                "{skills}: {error:#}"
+            );
+        }
+        let many: Vec<String> = (0..=MAX_USER_SKILLS).map(|i| format!("\"s{i}\"")).collect();
+        assert!(
+            config(&format!("skills = [{}]", many.join(", ")), None)
+                .validate()
+                .is_err()
+        );
+
+        // No skills: nothing to check.
+        config("", None).check_skills().unwrap();
+        config("skills = []", None).check_skills().unwrap();
+        let skilled = "skills = [\"yapcad\", \"print-farm\"]";
+        let skilled_config = config(skilled, None);
+        skilled_config.validate().unwrap();
+        assert_eq!(skilled_config.skills_for("rich"), ["yapcad", "print-farm"]);
+        let error = skilled_config.check_skills().unwrap_err();
+        assert!(
+            error.to_string().contains("[session_fabric.skills]"),
+            "{error:#}"
+        );
+        for contents in ["", "[session_fabric.skills]\nenabled = false\n"] {
+            std::fs::write(&xshell, contents).unwrap();
+            assert!(config(skilled, Some(&xshell)).check_skills().is_err());
+        }
+        std::fs::write(&xshell, "[session_fabric.skills]\nenabled = true\n").unwrap();
+        config(skilled, Some(&xshell)).check_skills().unwrap();
     }
 
     #[test]

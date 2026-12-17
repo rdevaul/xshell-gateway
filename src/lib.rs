@@ -51,6 +51,12 @@ pub fn daemon(
         .provider(Arc::new(memory::MemoryProvider::new(
             workspace.clone(),
             Arc::clone(&directory),
+            config
+                .users
+                .iter()
+                .filter(|user| config.writes_shared_memory(&user.name))
+                .map(|user| user.name.clone())
+                .collect(),
         )))
         .provider(Arc::new(schedule::ScheduleProvider::new(
             store,

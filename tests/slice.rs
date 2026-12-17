@@ -298,6 +298,8 @@ fn a_chat_message_becomes_a_turn_with_that_users_memory_and_tools() {
                 tools: None,
                 shell: Some(Shell::Unrestricted),
                 models: None,
+                skills: None,
+                shared_memory: None,
             },
             User {
                 name: "bob".into(),
@@ -309,6 +311,8 @@ fn a_chat_message_becomes_a_turn_with_that_users_memory_and_tools() {
                 tools: Some(["memory", "schedule"].map(String::from).to_vec()),
                 shell: None,
                 models: None,
+                skills: None,
+                shared_memory: None,
             },
         ],
     });
@@ -447,6 +451,7 @@ fn a_chat_message_becomes_a_turn_with_that_users_memory_and_tools() {
                 ],
                 tools: SessionTools::Only(vec!["memory_read".into()]),
                 shell: ShellContainment::Ambient,
+                skills: Vec::new(),
             })
             .unwrap();
     }

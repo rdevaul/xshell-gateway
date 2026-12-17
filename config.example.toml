@@ -124,10 +124,19 @@ active_hours = "08:00-22:00"
 # confined to that user's data: give it only to someone you trust as you
 # trust yourself. It needs max_approval = "auto" in the xshell configuration;
 # see "Shell" in the README, which also covers logging every command.
+#
+# `shared_memory = "write"` lets a user's agent change the shared memory,
+# which every user's conversations see. Without it, it can only read it.
+#
+# `skills` names the signed skills a user's agent may use. Each must be
+# installed in sybild with `xshell skills install`, and skills turned on in
+# the xshell configuration; see "Skills" in the README.
 [[users]]
 name = "alice"
 telegram_id = 111111111
 shell = "unrestricted"
+# skills = ["yapcad", "print-farm"]
+# shared_memory = "write"
 
 [[users]]
 name = "bob"

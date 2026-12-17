@@ -156,6 +156,8 @@ mod tests {
                     tools: None,
                     shell: None,
                     models: None,
+                    skills: None,
+                    shared_memory: None,
                 })
                 .to_vec(),
         }
