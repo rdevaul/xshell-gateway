@@ -158,6 +158,8 @@ fn upgrade_from(fixture: &str) {
             reserve_output_tokens: None,
             anthropic: Default::default(),
             fallback: None,
+            vision: false,
+            max_images: None,
             subagent_model: None,
             tool_model: None,
         }),
@@ -232,6 +234,7 @@ fn upgrade_from(fixture: &str) {
                 sender: sender.to_string(),
                 chat: sender.to_string(),
                 text: text.into(),
+                attachments: Vec::new(),
             })
             .unwrap();
         replies

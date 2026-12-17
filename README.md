@@ -63,6 +63,8 @@ Mattermost ─┴▶ gateway ──▶ session daemon (xshell) ──▶ model
   agent's `session_status` tool, report which model is answering.
 - **Subagents.** The agent can hand a self-contained task to a subagent,
   which can run on a model of its own, and on another again when it may act.
+- **Images.** A photo or image file sent in chat goes to the model, when
+  it is one that takes images.
 - An end-to-end test of all of the above against a fake model
   (`tests/slice.rs`).
 - A live check against a real model, run by hand or weekly on a self-hosted
@@ -77,7 +79,7 @@ Mattermost ─┴▶ gateway ──▶ session daemon (xshell) ──▶ model
 - A confined shell. Shell access is all or nothing today; confining it to
   chosen directories is being designed in xshell.
 - Channels and group chats (only direct messages are answered), Discord,
-  images and voice.
+  and voice. Files other than images are not passed on.
 - Skills, and signature checks on them.
 - Memory search; only whole files are read.
 - Summarizing old conversation, except with an Anthropic model and
@@ -316,6 +318,30 @@ it, and otherwise an estimate from xshell's measure of the history; set
 Every agent has the `session_status` tool, which returns the same as JSON,
 so it can answer "which model are you?" without the model's name in the
 system prompt. That keeps the prompt the same across a switch.
+
+**Images.** Send a photo or an image file the way the service does it: on
+Telegram as a photo or a file, with the message as its caption; on
+Mattermost attached to the post. A model with `vision = true` gets the
+images with the message. Only the model's endpoint gets them: set `vision`
+only on a model that takes images, or every request with one fails.
+
+```toml
+[models.claude]
+# ...
+vision = true
+# max_images = 20    # for an endpoint that limits images per request
+```
+
+- A model without `vision` is told an image was sent, and the answer ends
+  with a note naming the user's models that can see it.
+- Each image is downloaded only when a model will see it, and only for the
+  user it was sent by. The daemon decodes and re-encodes it, and stores it
+  with the user's session; a model that later takes over the conversation
+  without `vision` gets a short placeholder for each.
+- Up to 10 images per message, of up to 20 MB each. The photos of a
+  Telegram album that arrive together are one message.
+- Files that aren't images (a PDF, say) are not passed on yet; the user is
+  told.
 
 ## Tools and who gets them
 

@@ -128,6 +128,15 @@ pub struct Model {
     pub context_tokens: Option<usize>,
     #[serde(default)]
     pub reserve_output_tokens: Option<usize>,
+    /// Whether the model takes images. Only then are images sent in chat
+    /// passed on to it.
+    #[serde(default)]
+    pub vision: bool,
+    /// How many of the conversation's most recent images each request
+    /// carries; earlier ones are sent as placeholders. Some endpoints limit
+    /// this. Without it, there is no limit.
+    #[serde(default)]
+    pub max_images: Option<usize>,
     /// Settings for `provider = "anthropic"` only, as the `[model.anthropic]`
     /// table: effort, thinking, prompt caching and server-side compaction.
     /// The field names are those of an xshell model profile.
@@ -185,9 +194,8 @@ impl Model {
             max_history_bytes: self.max_history_bytes,
             context_tokens: self.context_tokens,
             reserve_output_tokens: self.reserve_output_tokens,
-            // Images from chat are not handled yet.
-            vision: false,
-            max_images: None,
+            vision: self.vision,
+            max_images: self.max_images,
             anthropic: self.anthropic.clone(),
             // A credential command is named by the daemon's own profile,
             // never by the gateway.

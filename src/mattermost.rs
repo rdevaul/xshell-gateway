@@ -10,11 +10,14 @@
 //! anyone else is passed on as `id:USER_ID`, which is no user's account, so
 //! the gateway refuses it.
 //!
+//! Files posted with a message come with it as [`Attachment`]s, fetched
+//! later through the REST API.
+//!
 //! When the WebSocket drops, the transport reconnects and fetches what was
 //! posted in the configured users' direct channels in the meantime. Posts
 //! sent while `sybild` was not running are not fetched.
 
-use crate::gateway::{Inbound, Service, Transport, chunks};
+use crate::gateway::{Attachment, Inbound, Service, Transport, chunks};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt};
@@ -313,8 +316,38 @@ impl Mattermost {
         if !post.kind.is_empty()
             || from_bot
             || accounts.me.as_deref() == Some(post.user_id.as_str())
-            || post.message.trim().is_empty()
         {
+            return None;
+        }
+        // The files' details, when the server sent them with the post;
+        // otherwise their ids alone, and the daemon finds out what they are.
+        let attachments: Vec<Attachment> = match post.metadata.files.is_empty() {
+            false => post
+                .metadata
+                .files
+                .into_iter()
+                .map(|file| Attachment {
+                    id: file.id,
+                    name: match file.name.is_empty() {
+                        true => "file".into(),
+                        false => file.name,
+                    },
+                    mime: file.mime_type.filter(|mime| !mime.is_empty()),
+                    size: file.size,
+                })
+                .collect(),
+            true => post
+                .file_ids
+                .into_iter()
+                .map(|id| Attachment {
+                    id,
+                    name: "file".into(),
+                    mime: None,
+                    size: None,
+                })
+                .collect(),
+        };
+        if post.message.trim().is_empty() && attachments.is_empty() {
             return None;
         }
         let sender = match accounts.usernames.get(&post.user_id) {
@@ -330,7 +363,11 @@ impl Mattermost {
             service: Service::Mattermost,
             sender,
             chat,
-            text: post.message,
+            text: match post.message.trim().is_empty() {
+                true => String::new(),
+                false => post.message,
+            },
+            attachments,
         })
     }
 }
@@ -401,6 +438,22 @@ impl Transport for Mattermost {
             .directs
             .insert(username.to_owned(), channel.clone());
         Ok(channel)
+    }
+
+    async fn fetch(&self, attachment: &Attachment, limit: u64) -> Result<Vec<u8>> {
+        let path = format!("/files/{}", attachment.id);
+        let mut response = self
+            .http
+            .get(format!("{}{path}", self.api))
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .with_context(|| format!("Mattermost GET {path} failed"))?;
+        let status = response.status();
+        if !status.is_success() {
+            bail!("Mattermost GET {path} was refused ({status})");
+        }
+        crate::gateway::read_bounded(&mut response, limit).await
     }
 
     async fn typing(&self, chat: &str) -> Result<()> {
@@ -482,6 +535,25 @@ struct Post {
     kind: String,
     #[serde(default)]
     props: serde_json::Map<String, Value>,
+    #[serde(default)]
+    file_ids: Vec<String>,
+    #[serde(default)]
+    metadata: PostMetadata,
+}
+
+#[derive(Default, Deserialize)]
+struct PostMetadata {
+    #[serde(default)]
+    files: Vec<FileInfo>,
+}
+
+#[derive(Deserialize)]
+struct FileInfo {
+    id: String,
+    #[serde(default)]
+    name: String,
+    mime_type: Option<String>,
+    size: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -550,17 +622,27 @@ mod tests {
                 "D",
                 post("9", "u1", json!({"root_id": "r1", "create_at": 20})),
             ),
+            // Files without text, and without their details.
+            posted(
+                "D",
+                post("10", "u1", json!({"message": "", "file_ids": ["f1", "f2"]})),
+            ),
         ] {
             if let Some(post) = event.direct_post() {
                 messages.extend(transport.inbound(&mut receiving, post));
             }
         }
-        let inbound = |sender: &str, chat: &str| Inbound {
-            service: Service::Mattermost,
-            sender: sender.into(),
-            chat: chat.into(),
-            text: "hello".into(),
-        };
+        let inbound =
+            |sender: &str, chat: &str| Inbound::text(Service::Mattermost, sender, chat, "hello");
+        let files = messages.pop().unwrap();
+        assert_eq!(files.text, "");
+        let ids: Vec<&str> = files
+            .attachments
+            .iter()
+            .map(|file| file.id.as_str())
+            .collect();
+        assert_eq!(ids, ["f1", "f2"]);
+        assert!(files.attachments.iter().all(Attachment::may_be_image));
         assert_eq!(
             messages,
             [

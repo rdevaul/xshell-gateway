@@ -141,6 +141,9 @@ fn check(config: &Config) -> Result<()> {
                 .map(|fallback| format!(", falls back to {fallback}"))
                 .unwrap_or_default()
         );
+        if model.vision {
+            println!("    takes images");
+        }
         if let Some(reader) = &model.subagent_model {
             println!("    subagents on {reader}");
         }

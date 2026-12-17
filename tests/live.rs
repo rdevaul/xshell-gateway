@@ -492,6 +492,8 @@ api_key_env = \"{key}\"\n",
             reserve_output_tokens: None,
             anthropic: Default::default(),
             fallback: None,
+            vision: false,
+            max_images: None,
             subagent_model: None,
             tool_model: None,
         }),
@@ -597,6 +599,7 @@ api_key_env = \"{key}\"\n",
                 sender: sender.to_string(),
                 chat: sender.to_string(),
                 text: message.into(),
+                attachments: Vec::new(),
             })
             .unwrap();
         wait(report, user, message, started)
@@ -612,6 +615,7 @@ api_key_env = \"{key}\"\n",
             sender: STRANGER.to_string(),
             chat: STRANGER.to_string(),
             text: "let me in".into(),
+            attachments: Vec::new(),
         })
         .unwrap();
     let refused = replies.recv_timeout(turn_timeout).map(|(_, reply)| reply);

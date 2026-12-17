@@ -72,7 +72,48 @@ pub struct Inbound {
     pub sender: String,
     /// Where on that service the answer goes.
     pub chat: String,
+    /// The text, which may be empty when files were sent.
     pub text: String,
+    /// Files sent with the message, not yet fetched.
+    pub attachments: Vec<Attachment>,
+}
+
+impl Inbound {
+    /// A message of text alone.
+    pub fn text(service: Service, sender: &str, chat: &str, text: &str) -> Self {
+        Self {
+            service,
+            sender: sender.to_owned(),
+            chat: chat.to_owned(),
+            text: text.to_owned(),
+            attachments: Vec::new(),
+        }
+    }
+}
+
+/// A file sent with a message, as the service describes it. Only the
+/// sender's own worker fetches it ([`Transport::fetch`]), and only when it
+/// will be passed on, so nothing from an unknown account is downloaded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attachment {
+    /// The service's id for the file.
+    pub id: String,
+    /// The file's name, for the agent and for messages to the user.
+    pub name: String,
+    /// The media type, when the service gives one.
+    pub mime: Option<String>,
+    /// The size in bytes, when the service gives one.
+    pub size: Option<u64>,
+}
+
+impl Attachment {
+    /// Whether this may be an image. A file of unknown type is tried: the
+    /// daemon decodes every image itself and refuses what isn't one.
+    pub fn may_be_image(&self) -> bool {
+        self.mime
+            .as_deref()
+            .is_none_or(|mime| mime.starts_with("image/"))
+    }
 }
 
 /// A chat service the gateway receives messages from and answers on.
@@ -91,6 +132,80 @@ pub trait Transport: Send + Sync + 'static {
     /// Show that an answer is being written in `chat`, for a few seconds.
     async fn typing(&self, _chat: &str) -> Result<()> {
         Ok(())
+    }
+    /// The contents of a file a message came with, at most `limit` bytes.
+    async fn fetch(&self, attachment: &Attachment, limit: u64) -> Result<Vec<u8>> {
+        let _ = limit;
+        bail!(
+            "{} cannot fetch attachments, so {} was not fetched",
+            self.service(),
+            attachment.name
+        )
+    }
+}
+
+/// The most images one message passes on.
+pub const MAX_IMAGES_PER_MESSAGE: usize = 10;
+/// The largest image passed on: what the daemon accepts.
+pub const MAX_IMAGE_BYTES: u64 = xshell_session::MAX_UPLOAD_IMAGE_BYTES;
+
+/// A message's images, as a turn carries them from one model's try to the
+/// next: fetched and stored in the session once, on the first model that
+/// can see them.
+struct Images {
+    service: Service,
+    /// The attachments that may be images.
+    pending: Vec<Attachment>,
+    /// Their references, once stored in the session.
+    stored: Option<Vec<xshell_core::ImageRef>>,
+    /// What the user is told about attachments that were not passed on.
+    notes: Vec<String>,
+}
+
+impl Images {
+    /// Sort a message's attachments: the images that will be passed on,
+    /// and a note for each that won't.
+    fn of(message: &Inbound) -> Self {
+        let mut pending = Vec::new();
+        let mut notes = Vec::new();
+        let mut others = Vec::new();
+        let mut extra = 0;
+        for attachment in &message.attachments {
+            if !attachment.may_be_image() {
+                others.push(attachment.name.clone());
+            } else if attachment.size.is_some_and(|size| size > MAX_IMAGE_BYTES) {
+                notes.push(format!(
+                    "({} is too large to look at; the limit is {} MB.)",
+                    attachment.name,
+                    MAX_IMAGE_BYTES / (1024 * 1024)
+                ));
+            } else if pending.len() == MAX_IMAGES_PER_MESSAGE {
+                extra += 1;
+            } else {
+                pending.push(attachment.clone());
+            }
+        }
+        if !others.is_empty() {
+            notes.push(format!(
+                "({} not passed on: only images are, for now.)",
+                match others.as_slice() {
+                    [one] => format!("{one} was"),
+                    many => format!("{} were", many.join(", ")),
+                }
+            ));
+        }
+        if extra > 0 {
+            notes.push(format!(
+                "(Only the first {MAX_IMAGES_PER_MESSAGE} images were passed on, not the other \
+{extra}.)"
+            ));
+        }
+        Self {
+            service: message.service,
+            pending,
+            stored: None,
+            notes,
+        }
     }
 }
 
@@ -422,12 +537,16 @@ impl Worker {
                     return Some((to, self.command(command)));
                 }
                 let typing = self.typing(message.service, &message.chat);
-                let outcome = self.turn(&message.text);
+                let mut images = Images::of(&message);
+                let outcome = self.turn(&message.text, Some(&mut images));
                 if let Some(typing) = typing {
                     typing.abort();
                 }
                 let reply = match outcome {
-                    Outcome::Answer { text, note } => self.with_notes(text, note),
+                    Outcome::Answer { text, note } => {
+                        let notes: Vec<String> = note.into_iter().chain(images.notes).collect();
+                        self.with_notes(text, (!notes.is_empty()).then(|| notes.join("\n")))
+                    }
                     Outcome::Failed => FAILED_REPLY.to_owned(),
                 };
                 Some((to, reply))
@@ -443,7 +562,7 @@ impl Worker {
                     }
                 };
                 // A failed heartbeat is not worth a message; it is logged.
-                match self.turn(&prompt) {
+                match self.turn(&prompt, None) {
                     Outcome::Answer { text, note } => crate::heartbeat::visible(&text)
                         .map(|text| (chat, self.with_notes(text, note))),
                     Outcome::Failed => None,
@@ -456,7 +575,7 @@ impl Worker {
 message from them; your answer will be sent to them.]\n\n{}",
                     task.id, self.user, task.created, task.prompt
                 );
-                let reply = match self.turn(&prompt) {
+                let reply = match self.turn(&prompt, None) {
                     Outcome::Answer { text, note } => self.with_notes(text, note),
                     Outcome::Failed => format!(
                         "Sorry, your scheduled task {} couldn't run: {}",
@@ -620,19 +739,33 @@ the earlier conversation."
     /// it fails before doing anything. A failure to reach the daemon is
     /// logged and reported as a failed turn, and the connection is reopened
     /// next time.
-    fn turn(&mut self, text: &str) -> Outcome {
+    ///
+    /// `images` are the message's, if it has any. A model that can see
+    /// images gets them; one that can't is told they were sent, and the user
+    /// is told which of their models can.
+    fn turn(&mut self, text: &str, mut images: Option<&mut Images>) -> Outcome {
         let chosen = self.models.current(&self.user);
         let allowed = self.config.models_for(&self.user);
         let mut model = chosen.clone();
         let mut tried = Vec::new();
         loop {
             tried.push(model.clone());
-            match self.bind(&model).and_then(|()| self.try_turn(text)) {
+            let mut unseen = None;
+            let attempt = self.bind(&model).and_then(|()| {
+                let (message, refs, note) = self.prepare(text, &model, images.as_deref_mut());
+                unseen = note;
+                self.try_turn(&message, refs)
+            });
+            match attempt {
                 Ok(Attempt::Answer(text)) => {
                     let fell_back_from = (model != chosen).then(|| chosen.clone());
-                    let note = fell_back_from
+                    let notes: Vec<String> = fell_back_from
                         .as_ref()
-                        .map(|from| format!("(answered by {model}: {from} was unavailable)"));
+                        .map(|from| format!("(answered by {model}: {from} was unavailable)"))
+                        .into_iter()
+                        .chain(unseen)
+                        .collect();
+                    let note = (!notes.is_empty()).then(|| notes.join("\n"));
                     self.models.record(&self.user, |activity| {
                         activity.answered_by = Some(model.clone());
                         activity.fell_back_from = fell_back_from;
@@ -665,8 +798,111 @@ the earlier conversation."
         }
     }
 
-    /// Run one turn for `text` on the session's current model.
-    fn try_turn(&mut self, text: &str) -> Result<Attempt> {
+    /// The message for a turn on `model`, the images it carries, and what
+    /// to tell the user when `model` can't see them.
+    fn prepare(
+        &mut self,
+        text: &str,
+        model: &str,
+        images: Option<&mut Images>,
+    ) -> (String, Vec<xshell_core::ImageRef>, Option<String>) {
+        let Some(images) = images.filter(|images| !images.pending.is_empty()) else {
+            return (text.to_owned(), Vec::new(), None);
+        };
+        let mut message = match text.trim().is_empty() {
+            true => "(No message, only what is attached.)".to_owned(),
+            false => text.to_owned(),
+        };
+        if !self.can_see_images(model) {
+            let names: Vec<&str> = images
+                .pending
+                .iter()
+                .map(|image| image.name.as_str())
+                .collect();
+            message.push_str(&format!(
+                "\n\n[{} attached {}, which you can't see: this model doesn't take images.]",
+                self.user,
+                names.join(", ")
+            ));
+            return (message, Vec::new(), Some(self.unseen_note(model)));
+        }
+        if images.stored.is_none() {
+            let stored = self.store(images);
+            images.stored = Some(stored);
+        }
+        (message, images.stored.clone().unwrap_or_default(), None)
+    }
+
+    fn can_see_images(&self, model: &str) -> bool {
+        self.config
+            .model_named(model)
+            .is_some_and(|model| model.vision)
+    }
+
+    /// What the user is told when `model` couldn't see their images.
+    fn unseen_note(&self, model: &str) -> String {
+        let seeing: Vec<String> = self
+            .config
+            .models_for(&self.user)
+            .into_iter()
+            .filter(|name| self.can_see_images(name))
+            .collect();
+        match seeing.as_slice() {
+            [] => format!("({model} can't see images, and none of your models can.)"),
+            [one] => format!("({model} can't see images. {one} can: switch with !model {one}.)"),
+            many => format!(
+                "({model} can't see images. These can: {}. Switch with !model NAME.)",
+                many.join(", ")
+            ),
+        }
+    }
+
+    /// Fetch `images` and store them in the session, which is open. One
+    /// that cannot be fetched or is not an image is left out, and the user
+    /// is told.
+    fn store(&mut self, images: &mut Images) -> Vec<xshell_core::ImageRef> {
+        let mut stored = Vec::new();
+        let transport = match self.transport(images.service) {
+            Ok(transport) => Arc::clone(transport),
+            Err(error) => {
+                eprintln!("gateway: cannot fetch {}'s images: {error:#}", self.user);
+                images
+                    .notes
+                    .push("(I couldn't fetch the images.)".to_owned());
+                return stored;
+            }
+        };
+        let Some(session) = self.session.as_mut() else {
+            return stored;
+        };
+        for image in &images.pending {
+            let result = self
+                .runtime
+                .block_on(transport.fetch(image, MAX_IMAGE_BYTES))
+                .and_then(|bytes| {
+                    session
+                        .client
+                        .upload_image(session.id.clone(), &bytes, image.name.clone())
+                });
+            match result {
+                Ok(reference) => stored.push(reference),
+                Err(error) => {
+                    eprintln!(
+                        "gateway: cannot pass on {}'s attachment {:?}: {error:#}",
+                        self.user, image.name
+                    );
+                    images
+                        .notes
+                        .push(format!("(I couldn't open {} as an image.)", image.name));
+                }
+            }
+        }
+        stored
+    }
+
+    /// Run one turn for `text` on the session's current model, with the
+    /// images, already stored in the session.
+    fn try_turn(&mut self, text: &str, images: Vec<xshell_core::ImageRef>) -> Result<Attempt> {
         let session = self.session.as_mut().context("no session is open")?;
         let (approval, limits) = match self.config.shell(&self.user) {
             // An unrestricted shell runs commands without asking, and gets
@@ -681,7 +917,7 @@ the earlier conversation."
             session.id.clone(),
             TurnInput::Agent {
                 message: stamped(text, crate::schedule::local_now()),
-                images: Vec::new(),
+                images,
             },
             approval,
             limits,
@@ -847,6 +1083,29 @@ pub fn stamped(text: &str, now: chrono::NaiveDateTime) -> String {
     )
 }
 
+/// Read `response`'s body, refusing more than `limit` bytes.
+pub async fn read_bounded(response: &mut reqwest::Response, limit: u64) -> Result<Vec<u8>> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit)
+    {
+        bail!("the file is larger than {limit} bytes");
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(reqwest::Error::without_url)
+        .context("the download failed")?
+    {
+        bytes.extend_from_slice(&chunk);
+        if bytes.len() as u64 > limit {
+            bail!("the file is larger than {limit} bytes");
+        }
+    }
+    Ok(bytes)
+}
+
 /// Connect to the embedded daemon, waiting while it starts.
 fn connect(socket: &std::path::Path) -> Result<SessionClient> {
     let started = Instant::now();
@@ -897,6 +1156,48 @@ pub fn chunks(text: &str, limit: usize) -> Result<Vec<&str>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_message_s_images_are_sorted_from_what_is_not_passed_on() {
+        let file = |name: &str, mime: Option<&str>, size: Option<u64>| Attachment {
+            id: name.into(),
+            name: name.into(),
+            mime: mime.map(str::to_owned),
+            size,
+        };
+        let mut message = Inbound::text(Service::Telegram, "1", "1", "look");
+        message.attachments = vec![
+            file("a.png", Some("image/png"), Some(10)),
+            file("b.pdf", Some("application/pdf"), None),
+            file("c.txt", Some("text/plain"), None),
+            file("huge.jpg", Some("image/jpeg"), Some(MAX_IMAGE_BYTES + 1)),
+            file("unknown", None, None),
+        ];
+        message.attachments.extend(
+            (0..MAX_IMAGES_PER_MESSAGE).map(|index| file(&format!("{index}.png"), None, None)),
+        );
+        let images = Images::of(&message);
+        let names: Vec<&str> = images
+            .pending
+            .iter()
+            .map(|image| image.name.as_str())
+            .collect();
+        assert_eq!(names.len(), MAX_IMAGES_PER_MESSAGE);
+        assert_eq!(names[..3], ["a.png", "unknown", "0.png"]);
+        assert_eq!(
+            images.notes,
+            [
+                "(huge.jpg is too large to look at; the limit is 20 MB.)",
+                "(b.pdf, c.txt were not passed on: only images are, for now.)",
+                "(Only the first 10 images were passed on, not the other 2.)",
+            ]
+        );
+        assert!(
+            Images::of(&Inbound::text(Service::Telegram, "1", "1", "hi"))
+                .pending
+                .is_empty()
+        );
+    }
 
     #[test]
     fn a_message_is_stamped_with_the_local_time() {

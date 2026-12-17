@@ -14,7 +14,7 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::Role;
-use xshell_gateway::gateway::{Inbound, Service, Transport};
+use xshell_gateway::gateway::{Attachment, Inbound, Service, Transport};
 use xshell_gateway::mattermost::Mattermost;
 
 use futures_util::{SinkExt, StreamExt};
@@ -178,6 +178,26 @@ Connection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
         }
     }
 
+    // A file's contents, for the bot only.
+    if let Some(id) = path.strip_prefix("/api/v4/files/")
+        && authorization == format!("Bearer {TOKEN}")
+    {
+        let body = format!("contents of {id}");
+        // A file whose id starts with `unsized` comes without its length,
+        // so only reading it shows how large it is.
+        let length = match id.starts_with("unsized") {
+            true => String::new(),
+            false => format!("Content-Length: {}\r\n", body.len()),
+        };
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\n{length}\
+Connection: close\r\n\r\n{body}"
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+        let _ = stream.shutdown().await;
+        return;
+    }
+
     let (status, reply) = if authorization != format!("Bearer {TOKEN}") {
         (
             "401 Unauthorized",
@@ -337,6 +357,7 @@ async fn direct_messages_arrive_answers_go_out_and_a_reconnect_misses_nothing() 
         sender: sender.into(),
         chat: chat.into(),
         text: text.into(),
+        attachments: Vec::new(),
     };
     assert_eq!(
         next(&mut received).await,
@@ -436,6 +457,58 @@ async fn direct_messages_arrive_answers_go_out_and_a_reconnect_misses_nothing() 
             "{fetched:?}"
         );
     }
+    // Files come with the post, and are fetched only when asked for.
+    let mut with_files = post("p7", "u-rich", "dm-u-rich", "", now + 7);
+    with_files["file_ids"] = json!(["f1"]);
+    with_files["metadata"] = json!({"files": [
+        {"id": "f1", "name": "chart.png", "mime_type": "image/png", "size": 15},
+    ]});
+    server.push.send(posted("D", with_files)).unwrap();
+    let message = next(&mut received).await;
+    assert_eq!(message.text, "");
+    assert_eq!(
+        message.attachments,
+        [Attachment {
+            id: "f1".into(),
+            name: "chart.png".into(),
+            mime: Some("image/png".into()),
+            size: Some(15),
+        }]
+    );
+    assert!(
+        !state
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .any(|request| request.path.starts_with("/api/v4/files/"))
+    );
+    let attachment = &message.attachments[0];
+    assert_eq!(
+        transport.fetch(attachment, 1000).await.unwrap(),
+        b"contents of f1"
+    );
+    // A file larger than the limit is refused, not read whole: by its
+    // length, or as it is read when the server gives no length.
+    let error = transport.fetch(attachment, 4).await.unwrap_err();
+    assert!(
+        format!("{error:#}").contains("larger than 4 bytes"),
+        "{error:#}"
+    );
+    let unsized_file = Attachment {
+        id: "unsized1".into(),
+        ..attachment.clone()
+    };
+    assert_eq!(
+        transport.fetch(&unsized_file, 1000).await.unwrap(),
+        b"contents of unsized1"
+    );
+    let error = transport.fetch(&unsized_file, 4).await.unwrap_err();
+    assert!(
+        format!("{error:#}").contains("larger than 4 bytes"),
+        "{error:#}"
+    );
+
     // The drop was logged as a failed receive, and nothing else failed.
     let error = failed.try_recv().unwrap();
     assert!(error.contains("closed the WebSocket"), "{error}");

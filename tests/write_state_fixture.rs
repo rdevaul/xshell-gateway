@@ -231,6 +231,7 @@ tools = ["memory"]
                 sender: sender.to_string(),
                 chat: sender.to_string(),
                 text: text.into(),
+                attachments: Vec::new(),
             })
             .unwrap();
         replies

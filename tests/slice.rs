@@ -273,6 +273,8 @@ fn a_chat_message_becomes_a_turn_with_that_users_memory_and_tools() {
             reserve_output_tokens: None,
             anthropic: Default::default(),
             fallback: None,
+            vision: false,
+            max_images: None,
             subagent_model: None,
             tool_model: None,
         }),
@@ -363,6 +365,7 @@ fn a_chat_message_becomes_a_turn_with_that_users_memory_and_tools() {
                 sender: sender.to_string(),
                 chat: sender.to_string(),
                 text: text.into(),
+                attachments: Vec::new(),
             })
             .unwrap();
         replies.recv_timeout(REPLY_TIMEOUT).expect("no reply")
@@ -587,6 +590,7 @@ fn a_chat_message_becomes_a_turn_with_that_users_memory_and_tools() {
                 sender: sender.into(),
                 chat: format!("dm-{sender}"),
                 text: text.into(),
+                attachments: Vec::new(),
             })
             .unwrap();
         work_replies.recv_timeout(REPLY_TIMEOUT).expect("no reply")
