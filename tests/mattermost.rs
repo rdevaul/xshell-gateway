@@ -236,6 +236,8 @@ fn route(method: &str, path: &str, body: &Value, state: &Mutex<State>) -> (&'sta
         }
         ("POST", "/api/v4/posts") => (ok, json!({"id": "new-post"})),
         ("POST", "/api/v4/users/bot1/typing") => (ok, json!({"status": "OK"})),
+        ("PUT", "/api/v4/posts/new-post/patch") => (ok, json!({"id": "new-post"})),
+        ("DELETE", "/api/v4/posts/new-post") => (ok, json!({"status": "OK"})),
         _ if method == "GET" && path.starts_with("/api/v4/channels/") => {
             let channel = path
                 .trim_start_matches("/api/v4/channels/")
@@ -402,6 +404,49 @@ async fn direct_messages_arrive_answers_go_out_and_a_reconnect_misses_nothing() 
                 .requests
                 .iter()
                 .all(|request| request.authorization == format!("Bearer {TOKEN}"))
+        );
+    }
+
+    // A status message is posted, edited in place and removed.
+    let id = transport
+        .post("dm-u-rich", "⏳ Working on it")
+        .await
+        .unwrap();
+    assert_eq!(id.as_deref(), Some("new-post"));
+    transport
+        .edit(
+            "dm-u-rich",
+            "new-post",
+            "⏳ Working on it\n• reading skill yapcad",
+        )
+        .await
+        .unwrap();
+    transport.delete("dm-u-rich", "new-post").await.unwrap();
+    {
+        let state = state.lock().unwrap();
+        let tail: Vec<(&str, &str)> = state
+            .requests
+            .iter()
+            .rev()
+            .take(3)
+            .map(|request| (request.method.as_str(), request.path.as_str()))
+            .collect();
+        assert_eq!(
+            tail,
+            [
+                ("DELETE", "/api/v4/posts/new-post"),
+                ("PUT", "/api/v4/posts/new-post/patch"),
+                ("POST", "/api/v4/posts"),
+            ]
+        );
+        let patch = state
+            .requests
+            .iter()
+            .find(|request| request.method == "PUT")
+            .unwrap();
+        assert_eq!(
+            patch.body["message"],
+            "⏳ Working on it\n• reading skill yapcad"
         );
     }
 

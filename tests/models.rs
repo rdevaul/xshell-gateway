@@ -377,6 +377,9 @@ models = ["solo"]
         .to_owned();
     let status: Value = serde_json::from_str(&result).unwrap();
     assert_eq!(status["current_model"]["name"], "big", "{status}");
+    // Alice has no skills configured; the report says so rather than
+    // leaving the agent to guess.
+    assert_eq!(status["skills"], json!([]), "{status}");
     assert_eq!(status["current_model"]["fallback"], "small", "{status}");
     assert_eq!(status["last_turn"]["answered_by"], "small", "{status}");
     assert_eq!(status["last_turn"]["fell_back_from"], "big", "{status}");

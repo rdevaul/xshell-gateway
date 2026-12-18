@@ -155,6 +155,39 @@ impl Transport for Telegram {
         Ok(())
     }
 
+    async fn post(&self, chat: &str, text: &str) -> Result<Option<String>> {
+        let sent: serde_json::Value = self
+            .call(
+                "sendMessage",
+                json!({"chat_id": chat.parse::<i64>()?, "text": text}),
+            )
+            .await?;
+        let id = sent["message_id"]
+            .as_i64()
+            .context("Telegram returned a message without an id")?;
+        Ok(Some(id.to_string()))
+    }
+
+    async fn edit(&self, chat: &str, id: &str, text: &str) -> Result<()> {
+        let _edited: serde_json::Value = self
+            .call(
+                "editMessageText",
+                json!({"chat_id": chat.parse::<i64>()?, "message_id": id.parse::<i64>()?, "text": text}),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn delete(&self, chat: &str, id: &str) -> Result<()> {
+        let _deleted: bool = self
+            .call(
+                "deleteMessage",
+                json!({"chat_id": chat.parse::<i64>()?, "message_id": id.parse::<i64>()?}),
+            )
+            .await?;
+        Ok(())
+    }
+
     async fn typing(&self, chat: &str) -> Result<()> {
         let _sent: bool = self
             .call(
