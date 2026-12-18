@@ -30,9 +30,6 @@ use xshell_session::{
 
 /// How long a worker waits for the embedded daemon to accept connections.
 const DAEMON_READY_TIMEOUT: Duration = Duration::from_secs(30);
-/// How often a typing indicator is renewed while a turn runs; the services
-/// show one for about five seconds.
-const TYPING_EVERY: Duration = Duration::from_secs(4);
 /// How long one events request waits for something to happen.
 const EVENT_WAIT_MS: u64 = 1000;
 /// What a user is told when their turn fails. Details go to the log: a
@@ -131,6 +128,20 @@ pub trait Transport: Send + Sync + 'static {
     }
     /// Show that an answer is being written in `chat`, for a few seconds.
     async fn typing(&self, _chat: &str) -> Result<()> {
+        Ok(())
+    }
+    /// Post `text` as a message that [`edit`](Self::edit) and
+    /// [`delete`](Self::delete) can change later, and return its id. `None`,
+    /// and nothing posted, on a service that cannot edit messages.
+    async fn post(&self, _chat: &str, _text: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
+    /// Replace the text of a message [`post`](Self::post) returned.
+    async fn edit(&self, _chat: &str, _id: &str, _text: &str) -> Result<()> {
+        Ok(())
+    }
+    /// Remove a message [`post`](Self::post) returned.
+    async fn delete(&self, _chat: &str, _id: &str) -> Result<()> {
         Ok(())
     }
     /// The contents of a file a message came with, at most `limit` bytes.
@@ -378,6 +389,7 @@ impl Dispatcher {
                 pending: Arc::clone(&pending),
                 session: None,
                 notice: None,
+                progress: None,
             };
             thread::Builder::new()
                 .name(format!("chat-{user}"))
@@ -414,6 +426,8 @@ struct Worker {
     session: Option<Session>,
     /// Something to tell the user with their next answer.
     notice: Option<String>,
+    /// What the chat shows while a turn it asked for runs.
+    progress: Option<crate::progress::Progress>,
 }
 
 struct Session {
@@ -536,11 +550,11 @@ impl Worker {
                 if let Some(command) = Command::parse(&message.text) {
                     return Some((to, self.command(command)));
                 }
-                let typing = self.typing(message.service, &message.chat);
+                self.progress = self.progress(message.service, &message.chat);
                 let mut images = Images::of(&message);
                 let outcome = self.turn(&message.text, Some(&mut images));
-                if let Some(typing) = typing {
-                    typing.abort();
+                if let Some(progress) = self.progress.take() {
+                    progress.finish();
                 }
                 let reply = match outcome {
                     Outcome::Answer { text, note } => {
@@ -587,17 +601,17 @@ message from them; your answer will be sent to them.]\n\n{}",
         }
     }
 
-    /// Keep a typing indicator up in `chat` until the task is aborted.
-    fn typing(&self, service: Service, chat: &str) -> Option<tokio::task::JoinHandle<()>> {
+    /// Show in `chat` that a turn is running, and what it is doing.
+    fn progress(&self, service: Service, chat: &str) -> Option<crate::progress::Progress> {
         let transport = Arc::clone(self.transports.get(&service)?);
-        let chat = chat.to_owned();
-        Some(self.runtime.spawn(async move {
-            loop {
-                // Only a nicety: a failure is not worth a log line each time.
-                let _ = transport.typing(&chat).await;
-                tokio::time::sleep(TYPING_EVERY).await;
-            }
-        }))
+        let model = self.models.resolve(&self.user).0;
+        Some(crate::progress::Progress::start(
+            &self.runtime,
+            transport,
+            chat.to_owned(),
+            model,
+            crate::progress::Pace::default(),
+        ))
     }
 
     /// `text` with what the user should be told after it.
@@ -945,7 +959,27 @@ the earlier conversation."
                             partial: false,
                             ..
                         } => answer = Some(content),
-                        ExecutionEvent::ToolRequested { .. } => acted = true,
+                        ExecutionEvent::ToolRequested { call } => {
+                            acted = true;
+                            if let Some(progress) = &self.progress {
+                                progress.tool(&call);
+                            }
+                        }
+                        ExecutionEvent::ProviderRetry {
+                            attempt,
+                            limit,
+                            delay_ms,
+                            reason,
+                        } => {
+                            eprintln!(
+                                "gateway: {}'s turn {turn_id}: model request failed, retry \
+{attempt} of {limit} in {delay_ms} ms: {reason}",
+                                self.user
+                            );
+                            if let Some(progress) = &self.progress {
+                                progress.retry(attempt, limit, Duration::from_millis(delay_ms));
+                            }
+                        }
                         ExecutionEvent::ApprovalRequested { call, .. } => {
                             session.client.approve(
                                 session.id.clone(),
