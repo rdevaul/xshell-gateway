@@ -319,6 +319,15 @@ models, and how much of the model's context window the conversation takes.
 That is the provider's count of the last request when the current model made
 it, and otherwise an estimate from xshell's measure of the history; set
 `context_tokens` for a percentage.
+**While a turn runs.** The chat shows what the agent is doing in a status
+message that is edited as it goes and removed when the answer comes; a
+quick answer gets only the typing indicator. `!status`, `!model` and
+`!cancel` (or `!stop`) are answered at once, without waiting for the turn:
+`!model NAME` takes effect from the next message, and `!cancel` stops the
+turn. A model request that fails is tried at most three more times, so a
+model that is down fails the turn within half a minute, and its fallback
+answers if it has one.
+
 Every agent has the `session_status` tool, which returns the same as JSON,
 so it can answer "which model are you?" without the model's name in the
 system prompt. That keeps the prompt the same across a switch.

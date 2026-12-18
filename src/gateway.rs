@@ -15,7 +15,7 @@ use crate::workspace::Workspace;
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -30,6 +30,12 @@ use xshell_session::{
 
 /// How long a worker waits for the embedded daemon to accept connections.
 const DAEMON_READY_TIMEOUT: Duration = Duration::from_secs(30);
+/// The most times a chat turn sends a failed model request again. Each try
+/// waits longer than the last, so more would leave someone waiting for
+/// minutes on a model that is down.
+const CHAT_PROVIDER_RETRIES: usize = 3;
+/// What a user is told when the turn they cancelled has stopped.
+const CANCELLED_REPLY: &str = "(Stopped.)";
 /// How long one events request waits for something to happen.
 const EVENT_WAIT_MS: u64 = 1000;
 /// What a user is told when their turn fails. Details go to the log: a
@@ -341,6 +347,33 @@ struct WorkerHandle {
     jobs: mpsc::Sender<Job>,
     /// Jobs queued or running, so the scheduler can tell a busy user.
     pending: Arc<AtomicUsize>,
+    control: Arc<Control>,
+}
+
+/// What the dispatcher and a user's worker share about the turn running.
+#[derive(Default)]
+struct Control {
+    /// When the running turn started, if one is running.
+    running: Mutex<Option<Instant>>,
+    /// Set by `!cancel`; the worker cancels its turn and clears it.
+    cancel: AtomicBool,
+}
+
+impl Control {
+    fn running_for(&self) -> Option<Duration> {
+        self.running
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .map(|started| started.elapsed())
+    }
+
+    fn set_running(&self, running: bool) {
+        *self
+            .running
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = running.then(Instant::now);
+        self.cancel.store(false, Ordering::Release);
+    }
 }
 
 impl Dispatcher {
@@ -363,7 +396,60 @@ impl Dispatcher {
             }
             return;
         };
+        // A command is answered at once while the user's turn is running,
+        // rather than waiting behind it: that is when `!cancel` is needed,
+        // and `!model` and `!status` should not take as long as the turn.
+        if let Some(command) = Command::parse(&message.text)
+            && let Some(control) = self.control(&user.name)
+            && let Some(running) = control.running_for()
+        {
+            let reply = self.while_running(&user.name, command, &control, running);
+            if let Err(error) = transport.send(&message.chat, &reply).await {
+                eprintln!("gateway: cannot answer {}: {error:#}", user.name);
+            }
+            return;
+        }
         self.enqueue(&user.name, Job::Chat(message));
+    }
+
+    fn control(&self, user: &str) -> Option<Arc<Control>> {
+        self.workers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(user)
+            .map(|handle| Arc::clone(&handle.control))
+    }
+
+    /// The answer to `command` while `user`'s turn has run for `running`.
+    fn while_running(
+        &self,
+        user: &str,
+        command: Command,
+        control: &Control,
+        running: Duration,
+    ) -> String {
+        match command {
+            Command::Cancel => {
+                control.cancel.store(true, Ordering::Release);
+                "Stopping what I'm working on.".to_owned()
+            }
+            Command::Model(None) => model_reply(&self.config, &self.models, user),
+            Command::Model(Some(name)) => {
+                let current = self.models.current(user);
+                match choose_model(&self.config, &self.models, user, &name) {
+                    Ok(reply) => format!(
+                        "{reply} The answer I'm working on now comes from {current}; your next \
+message goes to {name}."
+                    ),
+                    Err(reply) => reply,
+                }
+            }
+            Command::Status => format!(
+                "{}\nWorking on your message: running for {}s.",
+                self.models.describe(user),
+                running.as_secs()
+            ),
+        }
     }
 
     /// Queue `job` for `user`. Jobs for one user run in the order queued.
@@ -379,7 +465,9 @@ impl Dispatcher {
         let handle = workers.entry(user.to_owned()).or_insert_with(|| {
             let (jobs, queue) = mpsc::channel();
             let pending = Arc::new(AtomicUsize::new(0));
+            let control = Arc::new(Control::default());
             let worker = Worker {
+                control: Arc::clone(&control),
                 user: user.to_owned(),
                 config: Arc::clone(&self.config),
                 directory: Arc::clone(&self.directory),
@@ -395,7 +483,11 @@ impl Dispatcher {
                 .name(format!("chat-{user}"))
                 .spawn(move || worker.run(queue))
                 .expect("cannot start a user's worker thread");
-            WorkerHandle { jobs, pending }
+            WorkerHandle {
+                jobs,
+                pending,
+                control,
+            }
         });
         handle.pending.fetch_add(1, Ordering::AcqRel);
         if handle.jobs.send(job).is_err() {
@@ -428,6 +520,8 @@ struct Worker {
     notice: Option<String>,
     /// What the chat shows while a turn it asked for runs.
     progress: Option<crate::progress::Progress>,
+    /// Shared with the dispatcher: whether a turn runs, and `!cancel`.
+    control: Arc<Control>,
 }
 
 struct Session {
@@ -456,6 +550,8 @@ enum Outcome {
     },
     /// The turn failed or was cancelled; the reason is in the log.
     Failed,
+    /// The user stopped it with `!cancel`.
+    Cancelled,
 }
 
 /// How one model's try at a turn ended.
@@ -467,6 +563,8 @@ enum Attempt {
         /// limit.
         retryable: bool,
     },
+    /// Stopped by the user's `!cancel`: not tried on another model.
+    Cancelled,
 }
 
 /// A message to the gateway itself rather than the agent.
@@ -476,6 +574,90 @@ pub enum Command {
     Model(Option<String>),
     /// `!status`: the model and the conversation's size.
     Status,
+    /// `!cancel`: stop the turn that is running.
+    Cancel,
+}
+
+/// How a chat turn is approved and limited, for a user with `shell`.
+fn chat_policy(shell: Option<Shell>) -> (ApprovalPolicy, TurnLimits) {
+    let (approval, limits) = match shell {
+        // An unrestricted shell runs commands without asking, and gets the
+        // long limits that builds and test suites need.
+        Some(Shell::Unrestricted) => (ApprovalPolicy::Auto, TurnLimits::relaxed()),
+        // Other sessions hold only tools that need no approval. `ask` is
+        // still the right mode: anything that would prompt is denied, since
+        // nobody is at a terminal to answer.
+        None => (ApprovalPolicy::Ask, TurnLimits::default()),
+    };
+    // Someone is waiting in a chat: a model that is down should fail the
+    // turn in seconds, not after many longer and longer waits.
+    let limits = TurnLimits {
+        provider_retries: CHAT_PROVIDER_RETRIES,
+        ..limits
+    };
+    (approval, limits)
+}
+
+/// `!model`: which model `user` is on, and which others they can use.
+fn model_reply(config: &Config, models: &Models, user: &str) -> String {
+    let current = models.current(user);
+    let others: Vec<String> = config
+        .models_for(user)
+        .into_iter()
+        .filter(|name| *name != current)
+        .collect();
+    let mut reply = format!("You're talking with {}.", models.label(&current));
+    if others.is_empty() {
+        reply.push_str(" It's the only model set up for you.");
+    } else {
+        reply.push_str(&format!(
+            " You can switch to {} with !model NAME.",
+            others.join(", ")
+        ));
+    }
+    reply
+}
+
+/// `!model NAME`: record that `user` talks with `name` from now on. `Err`
+/// is the reply when they can't, or already do.
+fn choose_model(
+    config: &Config,
+    models: &Models,
+    user: &str,
+    name: &str,
+) -> std::result::Result<String, String> {
+    let allowed = config.models_for(user);
+    if !allowed.iter().any(|model| model == name) {
+        return Err(format!(
+            "There's no model called {name} for you. You can use {}.",
+            allowed.join(", ")
+        ));
+    }
+    let previous = models.current(user);
+    if name == previous {
+        return Err(format!(
+            "You're already talking with {}.",
+            models.label(name)
+        ));
+    }
+    if let Err(error) = models.choose(user, name) {
+        eprintln!("gateway: cannot keep {user}'s model choice: {error:#}");
+        return Err(FAILED_REPLY.to_owned());
+    }
+    let mut reply = format!(
+        "Switched to {}. The conversation carries on where it was.",
+        models.label(name)
+    );
+    let window = |model: &str| models.model(model).and_then(|model| model.context_tokens);
+    if let (Some(before), Some(after)) = (window(&previous), window(name))
+        && after < before
+    {
+        reply.push_str(&format!(
+            " {name} has a smaller context window than {previous}, so it may see less of the \
+earlier conversation."
+        ));
+    }
+    Ok(reply)
 }
 
 impl Command {
@@ -496,6 +678,7 @@ impl Command {
         match word.as_str() {
             "model" => Some(Self::Model((!rest.is_empty()).then(|| rest.to_lowercase()))),
             "status" if rest.is_empty() => Some(Self::Status),
+            "cancel" | "stop" if rest.is_empty() => Some(Self::Cancel),
             _ => None,
         }
     }
@@ -562,6 +745,7 @@ impl Worker {
                         self.with_notes(text, (!notes.is_empty()).then(|| notes.join("\n")))
                     }
                     Outcome::Failed => FAILED_REPLY.to_owned(),
+                    Outcome::Cancelled => CANCELLED_REPLY.to_owned(),
                 };
                 Some((to, reply))
             }
@@ -579,7 +763,7 @@ impl Worker {
                 match self.turn(&prompt, None) {
                     Outcome::Answer { text, note } => crate::heartbeat::visible(&text)
                         .map(|text| (chat, self.with_notes(text, note))),
-                    Outcome::Failed => None,
+                    Outcome::Failed | Outcome::Cancelled => None,
                 }
             }
             Job::Scheduled(task) => {
@@ -591,7 +775,7 @@ message from them; your answer will be sent to them.]\n\n{}",
                 );
                 let reply = match self.turn(&prompt, None) {
                     Outcome::Answer { text, note } => self.with_notes(text, note),
-                    Outcome::Failed => format!(
+                    Outcome::Failed | Outcome::Cancelled => format!(
                         "Sorry, your scheduled task {} couldn't run: {}",
                         task.id, task.prompt
                     ),
@@ -638,50 +822,19 @@ message from them; your answer will be sent to them.]\n\n{}",
                 }
                 self.models.describe(&self.user)
             }
-            Command::Model(None) => {
-                let current = self.models.current(&self.user);
-                let others: Vec<String> = self
-                    .config
-                    .models_for(&self.user)
-                    .into_iter()
-                    .filter(|name| *name != current)
-                    .collect();
-                let mut reply = format!("You're talking with {}.", self.models.label(&current));
-                if others.is_empty() {
-                    reply.push_str(" It's the only model set up for you.");
-                } else {
-                    reply.push_str(&format!(
-                        " You can switch to {} with !model NAME.",
-                        others.join(", ")
-                    ));
-                }
-                reply
-            }
+            Command::Model(None) => model_reply(&self.config, &self.models, &self.user),
             Command::Model(Some(name)) => self.switch(&name),
+            Command::Cancel => "Nothing is running.".to_owned(),
         };
         self.with_notes(reply, None)
     }
 
     /// `!model NAME`: put the user on `name` from now on.
     fn switch(&mut self, name: &str) -> String {
-        let allowed = self.config.models_for(&self.user);
-        if !allowed.iter().any(|model| model == name) {
-            return format!(
-                "There's no model called {name} for you. You can use {}.",
-                allowed.join(", ")
-            );
-        }
-        let previous = self.models.current(&self.user);
-        if name == previous {
-            return format!("You're already talking with {}.", self.models.label(name));
-        }
-        if let Err(error) = self.models.choose(&self.user, name) {
-            eprintln!(
-                "gateway: cannot keep {}'s model choice: {error:#}",
-                self.user
-            );
-            return FAILED_REPLY.to_owned();
-        }
+        let reply = match choose_model(&self.config, &self.models, &self.user, name) {
+            Ok(reply) => reply,
+            Err(reply) => return reply,
+        };
         // Rebind now, so that a problem is logged here; the next turn
         // tries again either way.
         if let Err(error) = self.bind(name) {
@@ -690,23 +843,6 @@ message from them; your answer will be sent to them.]\n\n{}",
                 self.user
             );
             self.session = None;
-        }
-        let mut reply = format!(
-            "Switched to {}. The conversation carries on where it was.",
-            self.models.label(name)
-        );
-        let window = |model: &str| {
-            self.models
-                .model(model)
-                .and_then(|model| model.context_tokens)
-        };
-        if let (Some(before), Some(after)) = (window(&previous), window(name))
-            && after < before
-        {
-            reply.push_str(&format!(
-                " {name} has a smaller context window than {previous}, so it may see less of \
-the earlier conversation."
-            ));
         }
         reply
     }
@@ -757,7 +893,14 @@ the earlier conversation."
     /// `images` are the message's, if it has any. A model that can see
     /// images gets them; one that can't is told they were sent, and the user
     /// is told which of their models can.
-    fn turn(&mut self, text: &str, mut images: Option<&mut Images>) -> Outcome {
+    fn turn(&mut self, text: &str, images: Option<&mut Images>) -> Outcome {
+        self.control.set_running(true);
+        let outcome = self.turn_on_models(text, images);
+        self.control.set_running(false);
+        outcome
+    }
+
+    fn turn_on_models(&mut self, text: &str, mut images: Option<&mut Images>) -> Outcome {
         let chosen = self.models.current(&self.user);
         let allowed = self.config.models_for(&self.user);
         let mut model = chosen.clone();
@@ -786,6 +929,7 @@ the earlier conversation."
                     });
                     return Outcome::Answer { text, note };
                 }
+                Ok(Attempt::Cancelled) => return Outcome::Cancelled,
                 Ok(Attempt::Failed { retryable }) => {
                     let fallback = self
                         .models
@@ -918,15 +1062,7 @@ the earlier conversation."
     /// images, already stored in the session.
     fn try_turn(&mut self, text: &str, images: Vec<xshell_core::ImageRef>) -> Result<Attempt> {
         let session = self.session.as_mut().context("no session is open")?;
-        let (approval, limits) = match self.config.shell(&self.user) {
-            // An unrestricted shell runs commands without asking, and gets
-            // the long limits that builds and test suites need.
-            Some(Shell::Unrestricted) => (ApprovalPolicy::Auto, Some(TurnLimits::relaxed())),
-            // Other sessions hold only tools that need no approval. `ask`
-            // is still the right mode: anything that would prompt is denied
-            // below, since nobody is at a terminal to answer.
-            None => (ApprovalPolicy::Ask, None),
-        };
+        let (approval, limits) = chat_policy(self.config.shell(&self.user));
         let turn_id = session.client.submit_with_limits(
             session.id.clone(),
             TurnInput::Agent {
@@ -934,7 +1070,7 @@ the earlier conversation."
                 images,
             },
             approval,
-            limits,
+            Some(limits),
             None,
         )?;
         let mut answer = None;
@@ -942,7 +1078,12 @@ the earlier conversation."
         // something, and is not tried again on another model.
         let mut acted = false;
         let mut usage = None;
+        let mut cancelling = false;
         loop {
+            if !cancelling && self.control.cancel.swap(false, Ordering::AcqRel) {
+                cancelling = true;
+                session.client.cancel(session.id.clone(), turn_id.clone())?;
+            }
             let batch = session
                 .client
                 .events(session.id.clone(), session.after, EVENT_WAIT_MS)?;
@@ -1019,7 +1160,10 @@ the earlier conversation."
                     }
                     SessionEventKind::TurnCancelled => {
                         eprintln!("gateway: {}'s turn {turn_id} was cancelled", self.user);
-                        return Ok(Attempt::Failed { retryable: false });
+                        return Ok(match cancelling {
+                            true => Attempt::Cancelled,
+                            false => Attempt::Failed { retryable: false },
+                        });
                     }
                     _ => {}
                 }
@@ -1251,6 +1395,29 @@ pub fn chunks(text: &str, limit: usize) -> Result<Vec<&str>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_chat_turn_tries_a_failed_model_request_three_times_more_at_most() {
+        for shell in [None, Some(Shell::Unrestricted)] {
+            let (_, limits) = chat_policy(shell);
+            assert_eq!(limits.provider_retries, 3, "{shell:?}");
+        }
+        // The shell still gets the long limits for builds.
+        let (approval, limits) = chat_policy(Some(Shell::Unrestricted));
+        assert_eq!(approval, ApprovalPolicy::Auto);
+        assert_eq!(limits.wall_time, TurnLimits::relaxed().wall_time);
+        assert_eq!(chat_policy(None).0, ApprovalPolicy::Ask);
+    }
+
+    #[test]
+    fn cancel_and_stop_are_commands() {
+        assert!(matches!(Command::parse("!cancel"), Some(Command::Cancel)));
+        assert!(matches!(
+            Command::parse("/stop@jarvis_bot"),
+            Some(Command::Cancel)
+        ));
+        assert!(Command::parse("!cancel everything").is_none());
+    }
 
     #[test]
     fn a_session_keeps_its_skills_only_while_they_are_what_the_user_should_have() {
