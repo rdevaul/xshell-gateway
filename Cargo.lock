@@ -2176,7 +2176,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 [[package]]
 name = "xshell-adapters"
 version = "0.2.0"
-source = "git+https://github.com/rdevaul/xshell?branch=feat%2Fskill-sessions#1494a65e0ee7e7f1e211f09881861aed4f04e0d2"
+source = "git+https://github.com/rdevaul/xshell?branch=feat%2Fskill-sessions#306703d61069e1e6672ed7f7cf401cd83cde7eee"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -2191,7 +2191,7 @@ dependencies = [
 [[package]]
 name = "xshell-audit"
 version = "0.2.0"
-source = "git+https://github.com/rdevaul/xshell?branch=feat%2Fskill-sessions#1494a65e0ee7e7f1e211f09881861aed4f04e0d2"
+source = "git+https://github.com/rdevaul/xshell?branch=feat%2Fskill-sessions#306703d61069e1e6672ed7f7cf401cd83cde7eee"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -2213,7 +2213,7 @@ dependencies = [
 [[package]]
 name = "xshell-core"
 version = "0.2.0"
-source = "git+https://github.com/rdevaul/xshell?branch=feat%2Fskill-sessions#1494a65e0ee7e7f1e211f09881861aed4f04e0d2"
+source = "git+https://github.com/rdevaul/xshell?branch=feat%2Fskill-sessions#306703d61069e1e6672ed7f7cf401cd83cde7eee"
 dependencies = [
  "serde",
  "serde_json",
@@ -2223,7 +2223,7 @@ dependencies = [
 [[package]]
 name = "xshell-execution"
 version = "0.2.0"
-source = "git+https://github.com/rdevaul/xshell?branch=feat%2Fskill-sessions#1494a65e0ee7e7f1e211f09881861aed4f04e0d2"
+source = "git+https://github.com/rdevaul/xshell?branch=feat%2Fskill-sessions#306703d61069e1e6672ed7f7cf401cd83cde7eee"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2273,7 +2273,7 @@ dependencies = [
 [[package]]
 name = "xshell-platform"
 version = "0.2.0"
-source = "git+https://github.com/rdevaul/xshell?branch=feat%2Fskill-sessions#1494a65e0ee7e7f1e211f09881861aed4f04e0d2"
+source = "git+https://github.com/rdevaul/xshell?branch=feat%2Fskill-sessions#306703d61069e1e6672ed7f7cf401cd83cde7eee"
 dependencies = [
  "anyhow",
  "libc",
@@ -2282,7 +2282,7 @@ dependencies = [
 [[package]]
 name = "xshell-pty"
 version = "0.2.0"
-source = "git+https://github.com/rdevaul/xshell?branch=feat%2Fskill-sessions#1494a65e0ee7e7f1e211f09881861aed4f04e0d2"
+source = "git+https://github.com/rdevaul/xshell?branch=feat%2Fskill-sessions#306703d61069e1e6672ed7f7cf401cd83cde7eee"
 dependencies = [
  "anyhow",
  "libc",
@@ -2293,7 +2293,7 @@ dependencies = [
 [[package]]
 name = "xshell-session"
 version = "0.2.0"
-source = "git+https://github.com/rdevaul/xshell?branch=feat%2Fskill-sessions#1494a65e0ee7e7f1e211f09881861aed4f04e0d2"
+source = "git+https://github.com/rdevaul/xshell?branch=feat%2Fskill-sessions#306703d61069e1e6672ed7f7cf401cd83cde7eee"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2318,7 +2318,7 @@ dependencies = [
 [[package]]
 name = "xshell-skills"
 version = "0.2.0"
-source = "git+https://github.com/rdevaul/xshell?branch=feat%2Fskill-sessions#1494a65e0ee7e7f1e211f09881861aed4f04e0d2"
+source = "git+https://github.com/rdevaul/xshell?branch=feat%2Fskill-sessions#306703d61069e1e6672ed7f7cf401cd83cde7eee"
 dependencies = [
  "base64 0.23.1",
  "ed25519-dalek",
