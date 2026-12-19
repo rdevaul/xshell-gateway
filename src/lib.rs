@@ -24,6 +24,7 @@ pub mod progress;
 pub mod schedule;
 pub mod scheduler;
 pub mod telegram;
+pub mod telegram_html;
 pub mod tls;
 pub mod web;
 pub mod workspace;

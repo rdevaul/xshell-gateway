@@ -147,10 +147,26 @@ impl Transport for Telegram {
         let chat: i64 = chat
             .parse()
             .with_context(|| format!("{chat:?} is not a Telegram chat id"))?;
-        for piece in chunks(text, MAX_MESSAGE_CHARS)? {
-            let _sent: serde_json::Value = self
-                .call("sendMessage", json!({"chat_id": chat, "text": piece}))
-                .await?;
+        // Markdown, as the agent writes it, rendered with Telegram's HTML.
+        for message in crate::telegram_html::messages(text, MAX_MESSAGE_CHARS) {
+            let sent: Result<serde_json::Value> = self
+                .call(
+                    "sendMessage",
+                    json!({"chat_id": chat, "text": message.html, "parse_mode": "HTML"}),
+                )
+                .await;
+            if let Err(error) = sent {
+                // Telegram refused the markup: send the text as written, so
+                // nothing is lost.
+                eprintln!(
+                    "gateway: Telegram refused a formatted message, sending it plain: {error:#}"
+                );
+                for piece in chunks(&message.plain, MAX_MESSAGE_CHARS)? {
+                    let _sent: serde_json::Value = self
+                        .call("sendMessage", json!({"chat_id": chat, "text": piece}))
+                        .await?;
+                }
+            }
         }
         Ok(())
     }
