@@ -18,6 +18,7 @@ pub mod directory;
 pub mod gateway;
 pub mod heartbeat;
 pub mod mattermost;
+pub mod media;
 pub mod memory;
 pub mod models;
 pub mod progress;
@@ -50,6 +51,11 @@ pub fn daemon(
 ) -> Result<Daemon> {
     let workspace = workspace::Workspace::new(config.workspace.clone());
     let mut tools = ToolRegistry::builder()
+        .provider(Arc::new(media::MediaProvider::new(
+            Arc::clone(config),
+            workspace.clone(),
+            Arc::clone(&directory),
+        )))
         .provider(Arc::new(memory::MemoryProvider::new(
             workspace.clone(),
             Arc::clone(&directory),

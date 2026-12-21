@@ -95,6 +95,55 @@ impl Telegram {
     }
 }
 
+impl Telegram {
+    /// A method that uploads a file: multipart, with the file as `field`.
+    async fn upload<R: for<'de> Deserialize<'de>>(
+        &self,
+        method: &str,
+        chat: i64,
+        field: &str,
+        file: &crate::media::OutgoingFile,
+    ) -> Result<R> {
+        let part = reqwest::multipart::Part::bytes(file.bytes.clone())
+            .file_name(file.name.clone())
+            .mime_str(&file.mime)?;
+        let mut form = reqwest::multipart::Form::new()
+            .text("chat_id", chat.to_string())
+            .part(field.to_owned(), part);
+        if let Some(caption) = &file.caption {
+            form = form.text("caption", caption.clone());
+        }
+        let response = self
+            .client
+            .post(format!("{}/{method}", self.base))
+            .multipart(form)
+            .send()
+            .await
+            // The URL holds the token; never let it into an error.
+            .map_err(reqwest::Error::without_url)
+            .with_context(|| format!("Telegram {method} failed"))?;
+        let reply: Reply<R> = response
+            .json()
+            .await
+            .map_err(reqwest::Error::without_url)
+            .with_context(|| format!("Telegram {method} sent an unreadable reply"))?;
+        match reply {
+            Reply {
+                ok: true,
+                result: Some(result),
+                ..
+            } => Ok(result),
+            Reply { description, .. } => bail!(
+                "Telegram {method} was refused: {}",
+                description.unwrap_or_else(|| "no reason given".into())
+            ),
+        }
+    }
+}
+
+/// The Bot API's limit for a photo; a larger image goes as a document.
+const MAX_PHOTO_BYTES: usize = 10 * 1024 * 1024;
+
 #[async_trait]
 impl Transport for Telegram {
     fn service(&self) -> Service {
@@ -202,6 +251,36 @@ impl Transport for Telegram {
             )
             .await?;
         Ok(())
+    }
+
+    async fn send_file(&self, chat: &str, file: &crate::media::OutgoingFile) -> Result<()> {
+        use crate::media::Kind;
+        let chat: i64 = chat
+            .parse()
+            .with_context(|| format!("{chat:?} is not a Telegram chat id"))?;
+        let (method, field) = match file.kind {
+            Kind::Image if file.bytes.len() <= MAX_PHOTO_BYTES => ("sendPhoto", "photo"),
+            Kind::Animation => ("sendAnimation", "animation"),
+            Kind::Video if file.mime == "video/mp4" => ("sendVideo", "video"),
+            Kind::Audio if matches!(file.mime.as_str(), "audio/mpeg" | "audio/mp4") => {
+                ("sendAudio", "audio")
+            }
+            Kind::Voice => ("sendVoice", "voice"),
+            _ => ("sendDocument", "document"),
+        };
+        let sent: Result<serde_json::Value> = self.upload(method, chat, field, file).await;
+        match sent {
+            Ok(_) => Ok(()),
+            // Telegram refuses some media it cannot process as that kind;
+            // as a document it still arrives.
+            Err(error) if method != "sendDocument" => {
+                eprintln!("gateway: {error:#}; sending {} as a document", file.name);
+                let _sent: serde_json::Value =
+                    self.upload("sendDocument", chat, "document", file).await?;
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
     }
 
     async fn typing(&self, chat: &str) -> Result<()> {

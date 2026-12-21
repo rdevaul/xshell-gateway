@@ -95,6 +95,13 @@ up what you saved before."
             ),
         ),
         (
+            "media",
+            "To show {user} an image, video, audio clip or file, send it with \
+chat_send_file as soon as you have it, rather than describing where it is. Save files \
+you make under outbox/ in your memory."
+                .replace("{user}", user),
+        ),
+        (
             "schedule",
             format!(
                 "Use the schedule tools when {user} asks to be reminded of something or wants \

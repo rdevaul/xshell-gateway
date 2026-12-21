@@ -128,7 +128,14 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
         let count = stream.read(&mut buffer).await.unwrap();
         request.extend_from_slice(&buffer[..count]);
     }
-    let body = serde_json::from_slice(&request[header_end..]).unwrap_or(Value::Null);
+    // A multipart upload is kept as text, for the test to look into.
+    let multipart = headers
+        .get("content-type")
+        .is_some_and(|kind| kind.starts_with("multipart/"));
+    let body = match multipart {
+        true => Value::String(String::from_utf8_lossy(&request[header_end..]).into_owned()),
+        false => serde_json::from_slice(&request[header_end..]).unwrap_or(Value::Null),
+    };
     let authorization = headers.get("authorization").cloned().unwrap_or_default();
     state.lock().unwrap().requests.push(Request {
         method: method.clone(),
@@ -235,6 +242,7 @@ fn route(method: &str, path: &str, body: &Value, state: &Mutex<State>) -> (&'sta
             (ok, json!({"id": format!("dm-{other}"), "type": "D"}))
         }
         ("POST", "/api/v4/posts") => (ok, json!({"id": "new-post"})),
+        ("POST", "/api/v4/files") => (ok, json!({"file_infos": [{"id": "uploaded1"}]})),
         ("POST", "/api/v4/users/bot1/typing") => (ok, json!({"status": "OK"})),
         ("PUT", "/api/v4/posts/new-post/patch") => (ok, json!({"id": "new-post"})),
         ("DELETE", "/api/v4/posts/new-post") => (ok, json!({"status": "OK"})),
@@ -404,6 +412,51 @@ async fn direct_messages_arrive_answers_go_out_and_a_reconnect_misses_nothing() 
                 .requests
                 .iter()
                 .all(|request| request.authorization == format!("Bearer {TOKEN}"))
+        );
+    }
+
+    // A file is uploaded, then posted with its caption, in the thread.
+    let red = std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/red.png"),
+    )
+    .unwrap();
+    transport
+        .send_file(
+            "dm-u-rich/root1",
+            &xshell_gateway::media::OutgoingFile {
+                name: "render.png".into(),
+                mime: "image/png".into(),
+                kind: xshell_gateway::media::Kind::Image,
+                bytes: red.clone(),
+                caption: Some("The render".into()),
+            },
+        )
+        .await
+        .unwrap();
+    {
+        let state = state.lock().unwrap();
+        let upload = state
+            .requests
+            .iter()
+            .find(|request| request.path == "/api/v4/files")
+            .unwrap();
+        let form = upload.body.as_str().unwrap();
+        assert!(
+            form.contains("name=\"channel_id\"\r\n\r\ndm-u-rich"),
+            "{form}"
+        );
+        assert!(form.contains("filename=\"render.png\""), "{form}");
+        assert!(form.contains("Content-Type: image/png"), "{form}");
+        let post = state
+            .requests
+            .iter()
+            .rev()
+            .find(|request| request.path == "/api/v4/posts")
+            .unwrap();
+        assert_eq!(
+            post.body,
+            json!({"channel_id": "dm-u-rich", "root_id": "root1", "message": "The render",
+                "file_ids": ["uploaded1"]})
         );
     }
 
