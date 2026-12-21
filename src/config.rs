@@ -63,8 +63,9 @@ pub struct WebSearch {
 }
 
 /// The tool groups a user can be given, and the tools in each.
-pub const TOOL_GROUPS: [(&str, &[&str]); 4] = [
+pub const TOOL_GROUPS: [(&str, &[&str]); 5] = [
     ("memory", &crate::memory::TOOL_NAMES),
+    ("media", &crate::media::TOOL_NAMES),
     ("schedule", &crate::schedule::TOOL_NAMES),
     ("web", &crate::web::TOOL_NAMES),
     // xshell's own delegation tool; see `Model::subagent_model`.
@@ -338,7 +339,7 @@ impl Config {
                 if !TOOL_GROUPS.iter().any(|(name, _)| name == group) {
                     bail!(
                         "user {:?} has unknown tool group {group:?}; the groups are memory, \
-schedule, web and subagents{}",
+media, schedule, web and subagents{}",
                         user.name,
                         if group == "shell" {
                             " (shell access is the separate `shell` setting)"
@@ -561,7 +562,7 @@ get, the first being where they start"
             .filter(|group| match chosen {
                 Some(chosen) => chosen.iter().any(|name| name == group),
                 None => match *group {
-                    "memory" | "schedule" => true,
+                    "memory" | "media" | "schedule" => true,
                     "web" => self.web_search.is_some(),
                     // Offered when one of the user's models names models
                     // for subagents. The tools are fixed when the session
@@ -820,7 +821,10 @@ mod tests {
         let config: Config = toml::from_str(EXAMPLE).unwrap();
         // The example configures web search, gives alice a shell, and leaves
         // bob on the defaults.
-        assert_eq!(config.tool_groups("alice"), ["memory", "schedule", "web"]);
+        assert_eq!(
+            config.tool_groups("alice"),
+            ["memory", "media", "schedule", "web"]
+        );
         assert_eq!(config.shell("alice"), Some(Shell::Unrestricted));
         assert_eq!(config.shell("bob"), None);
         assert!(
@@ -828,13 +832,17 @@ mod tests {
                 .session_tools("bob")
                 .contains(&"run_shell".to_owned())
         );
-        assert_eq!(config.tool_groups("bob"), ["memory", "schedule", "web"]);
+        assert_eq!(
+            config.tool_groups("bob"),
+            ["memory", "media", "schedule", "web"]
+        );
         assert_eq!(
             config.session_tools("bob"),
             [
                 "memory_read",
                 "memory_list",
                 "memory_write",
+                "chat_send_file",
                 "schedule_add",
                 "schedule_list",
                 "schedule_remove",
@@ -852,7 +860,7 @@ model = \"m\"\nbase_url = \"u\"\n[[users]]\nname = \"a\"\n[[users]]\nname = \"b\
 tools = [\"memory\"]\n",
         )
         .unwrap();
-        assert_eq!(plain.tool_groups("a"), ["memory", "schedule"]);
+        assert_eq!(plain.tool_groups("a"), ["memory", "media", "schedule"]);
         // A listed selection replaces the default; it does not add to it.
         assert_eq!(
             plain.session_tools("b"),

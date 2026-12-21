@@ -482,6 +482,51 @@ impl Transport for Mattermost {
         Ok(())
     }
 
+    async fn send_file(&self, chat: &str, file: &crate::media::OutgoingFile) -> Result<()> {
+        let (channel, root) = chat.split_once('/').unwrap_or((chat, ""));
+        // Upload, then post with it: Mattermost previews images, video and
+        // audio inline and offers anything else to download.
+        let part = reqwest::multipart::Part::bytes(file.bytes.clone())
+            .file_name(file.name.clone())
+            .mime_str(&file.mime)?;
+        let form = reqwest::multipart::Form::new()
+            .text("channel_id", channel.to_owned())
+            .part("files", part);
+        let response = self
+            .http
+            .post(format!("{}/files", self.api))
+            .bearer_auth(&self.token)
+            .multipart(form)
+            .send()
+            .await
+            .context("Mattermost POST /files failed")?;
+        let status = response.status();
+        if !status.is_success() {
+            bail!("Mattermost POST /files was refused ({status})");
+        }
+        let uploaded: Value = response
+            .json()
+            .await
+            .context("Mattermost POST /files sent an unreadable reply")?;
+        let id = uploaded["file_infos"][0]["id"]
+            .as_str()
+            .context("Mattermost stored the file but returned no id")?
+            .to_owned();
+        let _post: Value = self
+            .call(
+                reqwest::Method::POST,
+                "/posts",
+                Some(json!({
+                    "channel_id": channel,
+                    "root_id": root,
+                    "message": file.caption.clone().unwrap_or_default(),
+                    "file_ids": [id],
+                })),
+            )
+            .await?;
+        Ok(())
+    }
+
     async fn delete(&self, _chat: &str, id: &str) -> Result<()> {
         let _status: Value = self
             .call(reqwest::Method::DELETE, &format!("/posts/{id}"), None)

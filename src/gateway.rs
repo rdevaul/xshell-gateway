@@ -8,6 +8,7 @@
 //! same time, up to the daemon's own limit.
 
 use crate::config::{Config, Shell};
+use crate::directory::ChatTarget;
 use crate::directory::{Directory, session_name};
 use crate::models::{HistorySize, Models};
 use crate::schedule::{ScheduleStore, Task};
@@ -150,6 +151,10 @@ pub trait Transport: Send + Sync + 'static {
     async fn delete(&self, _chat: &str, _id: &str) -> Result<()> {
         Ok(())
     }
+    /// Send `file` into `chat`, shown as what it is where the service can.
+    async fn send_file(&self, _chat: &str, _file: &crate::media::OutgoingFile) -> Result<()> {
+        bail!("{} cannot send files", self.service())
+    }
     /// The contents of a file a message came with, at most `limit` bytes.
     async fn fetch(&self, attachment: &Attachment, limit: u64) -> Result<Vec<u8>> {
         let _ = limit;
@@ -227,7 +232,7 @@ impl Images {
 }
 
 /// The transports a gateway runs on, by service.
-type Transports = Arc<BTreeMap<Service, Arc<dyn Transport>>>;
+pub type Transports = Arc<BTreeMap<Service, Arc<dyn Transport>>>;
 
 /// Work for one user's agent.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -262,12 +267,15 @@ impl Gateway {
                 bail!("two transports for {service}");
             }
         }
+        let transports = Arc::new(by_service);
+        // Tools that send to a chat reach the transports through it.
+        directory.set_transports(Arc::clone(&transports));
         Ok(Self {
             dispatcher: Arc::new(Dispatcher {
                 config,
                 directory,
                 models,
-                transports: Arc::new(by_service),
+                transports,
                 runtime: OnceLock::new(),
                 workers: Mutex::new(HashMap::new()),
             }),
@@ -733,6 +741,10 @@ impl Worker {
                 if let Some(command) = Command::parse(&message.text) {
                     return Some((to, self.command(command)));
                 }
+                self.directory.set_chat(
+                    &self.user,
+                    ChatTarget::Chat(message.service, message.chat.clone()),
+                );
                 self.progress = self.progress(message.service, &message.chat);
                 let mut images = Images::of(&message);
                 let outcome = self.turn(&message.text, Some(&mut images));
@@ -751,6 +763,10 @@ impl Worker {
             }
             Job::Heartbeat => {
                 let chat = home()?;
+                if let Destination::Home(service, account) = &chat {
+                    self.directory
+                        .set_chat(&self.user, ChatTarget::Home(*service, account.clone()));
+                }
                 let workspace = Workspace::new(self.config.workspace.clone());
                 let prompt = match crate::heartbeat::prompt(&workspace, &self.user) {
                     Ok(prompt) => prompt?,
@@ -768,6 +784,10 @@ impl Worker {
             }
             Job::Scheduled(task) => {
                 let chat = home()?;
+                if let Destination::Home(service, account) = &chat {
+                    self.directory
+                        .set_chat(&self.user, ChatTarget::Home(*service, account.clone()));
+                }
                 let prompt = format!(
                     "[Scheduled task {}, which you set up for {} on {}. This is not a new \
 message from them; your answer will be sent to them.]\n\n{}",

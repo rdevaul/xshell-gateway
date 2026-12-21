@@ -257,6 +257,13 @@ pub fn describe(call: &ToolCall) -> String {
             None => "searching the web".into(),
         },
         "delegate_task" => "handing a task to a subagent".into(),
+        "chat_send_file" => match text("path") {
+            Some(path) => format!(
+                "sending {}",
+                clip(path.rsplit('/').next().unwrap_or(path), 60)
+            ),
+            None => "sending a file".into(),
+        },
         "schedule_add" => "setting up a scheduled task".into(),
         "schedule_list" => "listing scheduled tasks".into(),
         "schedule_remove" => "removing a scheduled task".into(),
