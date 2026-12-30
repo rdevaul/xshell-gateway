@@ -55,6 +55,9 @@ impl ContextProvider for WorkspaceContext {
         if self.config.shell(&user).is_some() {
             groups.push("shell");
         }
+        if self.config.writes_shared_memory(&user) {
+            groups.push("shared_memory");
+        }
         tokio::task::spawn_blocking(move || assemble(&workspace, &user, &groups).map(Some))
             .await
             .context("building the context stopped unexpectedly")?
@@ -111,6 +114,14 @@ returns its answer. It starts without this conversation, so put everything it ne
 task. Give it \"tools\": \"inherit\" only when it has to change something; otherwise it \
 can only read."
                 .to_owned(),
+        ),
+        (
+            "shared_memory",
+            format!(
+                "You can also change the shared memory, with memory_write and scope \"shared\". \
+Every user's conversations see it, so keep it to what the whole team should know, and tell \
+{user} what you changed."
+            ),
         ),
         (
             "shell",

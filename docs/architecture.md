@@ -177,6 +177,6 @@ the context, and costs one full read on the next turn.
 ## Next
 
 In rough order: a shell confined to chosen directories (in xshell), fetching
-web pages, skills with signature checks, Discord, files other than images, memory search, per-user time zones, and summarizing
+web pages, Discord, files other than images, memory search, per-user time zones, and summarizing
 compaction in xshell for models other than Anthropic's, which compact on the server
 (`context_management = "compact"`).

@@ -24,7 +24,7 @@ use xshell_execution::{
     ApprovalDecision, ApprovalPolicy, ApprovalSource, Approver, ExecutionEvent, TurnLimits,
 };
 use xshell_session::{
-    PersistenceMode, SessionClient, SessionCreation, SessionEventKind, SessionTools,
+    PersistenceMode, SessionClient, SessionCreation, SessionEventKind, SessionSkill, SessionTools,
     ShellContainment, TurnInput, Visibility,
 };
 
@@ -1010,6 +1010,7 @@ the earlier conversation."
             .binding(&model_name)
             .with_context(|| format!("there is no model {model_name}"))?;
         let tools = SessionTools::Only(self.config.session_tools(&self.user));
+        let skills = available_skills(&mut client, &self.user, &self.config.skills_for(&self.user));
         let creation = |history: Vec<ChatMessage>| -> Result<SessionCreation> {
             Ok(SessionCreation {
                 name: name.clone(),
@@ -1026,6 +1027,8 @@ the earlier conversation."
                 // Commands run with the daemon account's authority; a
                 // confined shell needs xshell's sandbox runner first.
                 shell: ShellContainment::Ambient,
+                // The daemon pins each to the version that is current now.
+                skills: skills.iter().map(|(name, _)| name.clone()).collect(),
             })
         };
         let existing = client
@@ -1042,6 +1045,16 @@ the earlier conversation."
                 // today's, keeping its conversation.
                 eprintln!(
                     "gateway: replacing {}'s session to give it the current tools",
+                    self.user
+                );
+                client.close(None)?;
+                client.create(creation(snapshot.history)?)?
+            } else if !same_skills(&snapshot.descriptor.skills, &skills) {
+                // Skills are pinned for a session's life too: when the
+                // user's list changes, or the operator installs a newer
+                // version, the conversation moves to a session with them.
+                eprintln!(
+                    "gateway: replacing {}'s session to give it the current skills",
                     self.user
                 );
                 client.close(None)?;
@@ -1071,6 +1084,54 @@ the earlier conversation."
             model: model_name,
         })
     }
+}
+
+/// Of the skills `wanted`, those installed and usable now, each with the
+/// manifest hash of its current version. A skill that is not is left out,
+/// with a warning in the log, so one missing skill does not leave the user
+/// without a session.
+fn available_skills(
+    client: &mut SessionClient,
+    user: &str,
+    wanted: &[String],
+) -> Vec<(String, String)> {
+    if wanted.is_empty() {
+        return Vec::new();
+    }
+    let installed = match client.skill_list() {
+        Ok(installed) => installed,
+        Err(error) => {
+            eprintln!("gateway: {user}'s skills are left out: {error:#}");
+            return Vec::new();
+        }
+    };
+    wanted
+        .iter()
+        .filter_map(|name| {
+            let current = installed
+                .iter()
+                .find(|skill| skill.current && &skill.name == name && skill.status.is_ok());
+            match current {
+                Some(skill) => Some((name.clone(), skill.manifest_sha256.clone())),
+                None => {
+                    eprintln!(
+                        "gateway: {user}'s skill {name} is not installed or cannot be used, so it \
+is left out"
+                    );
+                    None
+                }
+            }
+        })
+        .collect()
+}
+
+/// Whether a session's pinned skills are exactly `available`, in order.
+pub fn same_skills(pinned: &[SessionSkill], available: &[(String, String)]) -> bool {
+    pinned.len() == available.len()
+        && pinned
+            .iter()
+            .zip(available)
+            .all(|(skill, (name, hash))| &skill.name == name && &skill.manifest_sha256 == hash)
 }
 
 /// `text` with the local time it is sent at in front. The time goes in the
@@ -1156,6 +1217,43 @@ pub fn chunks(text: &str, limit: usize) -> Result<Vec<&str>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_session_keeps_its_skills_only_while_they_are_what_the_user_should_have() {
+        let skill = |name: &str, hash: &str| SessionSkill {
+            name: name.into(),
+            version: "1".into(),
+            manifest_sha256: hash.into(),
+            signer: "alice@example.com".into(),
+            description: "A skill.".into(),
+            scripts: Vec::new(),
+        };
+        let pinned = [skill("yapcad", "aa"), skill("voron", "bb")];
+        let available = |list: &[(&str, &str)]| -> Vec<(String, String)> {
+            list.iter()
+                .map(|(name, hash)| ((*name).to_owned(), (*hash).to_owned()))
+                .collect()
+        };
+        assert!(same_skills(
+            &pinned,
+            &available(&[("yapcad", "aa"), ("voron", "bb")])
+        ));
+        // A newer version, a skill more or less, another order.
+        assert!(!same_skills(
+            &pinned,
+            &available(&[("yapcad", "cc"), ("voron", "bb")])
+        ));
+        assert!(!same_skills(&pinned, &available(&[("yapcad", "aa")])));
+        assert!(!same_skills(
+            &pinned,
+            &available(&[("yapcad", "aa"), ("voron", "bb"), ("wbs", "dd")])
+        ));
+        assert!(!same_skills(
+            &pinned,
+            &available(&[("voron", "bb"), ("yapcad", "aa")])
+        ));
+        assert!(same_skills(&[], &[]));
+    }
 
     #[test]
     fn a_message_s_images_are_sorted_from_what_is_not_passed_on() {
