@@ -1,4 +1,5 @@
-//! Which user each daemon session belongs to.
+//! Which user each daemon session belongs to, and where each user's current
+//! job came from, so a tool can send something to that chat.
 //!
 //! The gateway creates one session per user and records it here. The memory
 //! tools and the context provider are told only a session id by the daemon,
@@ -7,11 +8,31 @@
 //! gets no personal memory and the memory tools refuse it.
 
 use std::collections::HashMap;
-use std::sync::RwLock;
+use std::sync::{Arc, OnceLock, RwLock};
 
-#[derive(Debug, Default)]
+use crate::gateway::{Service, Transport, Transports};
+
+/// Where a user's current job is answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChatTarget {
+    /// The chat a message came from.
+    Chat(Service, String),
+    /// The user's own direct chat on their home service, for heartbeats and
+    /// scheduled tasks: the account there.
+    Home(Service, String),
+}
+
+#[derive(Default)]
 pub struct Directory {
     users: RwLock<HashMap<String, String>>,
+    chats: RwLock<HashMap<String, ChatTarget>>,
+    transports: OnceLock<Transports>,
+}
+
+impl std::fmt::Debug for Directory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Directory").finish_non_exhaustive()
+    }
 }
 
 impl Directory {
@@ -27,6 +48,32 @@ impl Directory {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(session_id)
             .cloned()
+    }
+
+    /// Record where `user`'s current job is answered.
+    pub fn set_chat(&self, user: &str, target: ChatTarget) {
+        self.chats
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(user.to_owned(), target);
+    }
+
+    /// Where `user`'s current job is answered, if they have had one.
+    pub fn chat(&self, user: &str) -> Option<ChatTarget> {
+        self.chats
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(user)
+            .cloned()
+    }
+
+    /// The services the gateway runs on, set once when it starts.
+    pub fn set_transports(&self, transports: Transports) {
+        let _ = self.transports.set(transports);
+    }
+
+    pub fn transport(&self, service: Service) -> Option<Arc<dyn Transport>> {
+        self.transports.get()?.get(&service).cloned()
     }
 
     fn write(&self) -> std::sync::RwLockWriteGuard<'_, HashMap<String, String>> {

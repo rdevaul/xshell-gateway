@@ -404,6 +404,7 @@ fn a_chat_message_becomes_a_turn_with_that_users_memory_and_tools() {
             // The daemon lists its own tools first.
             [
                 "run_shell",
+                "chat_send_file",
                 "memory_read",
                 "memory_list",
                 "memory_write",

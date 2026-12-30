@@ -64,6 +64,9 @@ Mattermost ─┴▶ gateway ──▶ session daemon (xshell) ──▶ model
   agent's `session_status` tool, report which model is answering.
 - **Subagents.** The agent can hand a self-contained task to a subagent,
   which can run on a model of its own, and on another again when it may act.
+- **Files from the agent.** The agent can send an image, video, audio clip
+  or file into the chat with `chat_send_file`, shown as what it is on
+  Mattermost and Telegram (see [Sending files](#sending-files)).
 - **Images.** A photo or image file sent in chat goes to the model, when
   it is one that takes images.
 - **Skills.** Each user can have signed skills: instructions, and sometimes
@@ -356,15 +359,46 @@ vision = true
 - Files that aren't images (a PDF, say) are not passed on yet; the user is
   told.
 
+### Sending files
+
+`chat_send_file(path, caption?)` sends a file into the chat the agent is
+answering, while its turn runs, so a render arrives as soon as it exists.
+Its kind comes from its first bytes, not its name:
+
+| Kind | Mattermost | Telegram |
+|---|---|---|
+| PNG, JPEG, WebP | an inline image | a photo (over 10 MB: a document) |
+| GIF | an inline image | an animation |
+| MP4, MOV, WebM | an inline video | MP4 as a video; others as a document |
+| MP3, M4A, WAV, Ogg, FLAC | an inline player | MP3 and M4A as audio, Ogg Opus as a voice note; others as a document |
+| anything else | a file to download | a document |
+
+At most 50 MB, Telegram's limit for a bot. Telegram media it cannot play as
+that kind go as a document instead.
+
+Which files may go out:
+
+- **Without a shell**, only the user's own memory directory. The agent saves
+  what it makes under `outbox/` there.
+- **With a shell**, anything the shell could read, except the gateway's state
+  directory, the xshell configuration, and files that look like keys or
+  credentials (`.ssh`, `.gnupg`, `.aws`, a `secrets` directory, `*.pem`,
+  `*.key`, `.env` and the like). The shell can read those anyway; this keeps
+  an agent that was misled from posting one into a chat.
+
+Links are followed before the rules apply. Read-only subagents do not get
+the tool, since it sends something out.
+
 ## Tools and who gets them
 
 A user's `tools` line lists the tool groups their agent has. Without it, a
-user gets `memory` and `schedule`, plus `web` when `[web_search]` is
+user gets `memory`, `media` and `schedule`, plus `web` when `[web_search]` is
 configured. Shell access is a separate setting, `shell`.
 
 | Setting | Tools | What it reaches |
 |---|---|---|
 | `tools`: `memory` | `memory_read`, `memory_list`, `memory_write` | The user's own memory; shared memory read-only |
+| `tools`: `media` | `chat_send_file` | Sends a file into the chat; see [Sending files](#sending-files) |
 | `tools`: `schedule` | `schedule_add`, `schedule_list`, `schedule_remove` | The user's own tasks |
 | `tools`: `web` | `web_search` | A search service: titles, addresses and snippets |
 | `tools`: `subagents` | `delegate_task` | A subagent with the agent's tools, or only those that read; see [Models](#models) |
