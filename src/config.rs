@@ -197,6 +197,10 @@ impl Model {
             vision: self.vision,
             max_images: self.max_images,
             anthropic: self.anthropic.clone(),
+            // The gateway has no `[models.NAME.openai]` table yet, so an
+            // OpenAI-style model uses Chat Completions with no reasoning
+            // effort, as before xshell had these settings.
+            openai: Default::default(),
             // A credential command is named by the daemon's own profile,
             // never by the gateway.
             api_key_command: false,
