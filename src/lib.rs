@@ -20,6 +20,7 @@ pub mod heartbeat;
 pub mod mattermost;
 pub mod memory;
 pub mod models;
+pub mod progress;
 pub mod schedule;
 pub mod scheduler;
 pub mod telegram;

@@ -456,6 +456,39 @@ impl Transport for Mattermost {
         crate::gateway::read_bounded(&mut response, limit).await
     }
 
+    async fn post(&self, chat: &str, text: &str) -> Result<Option<String>> {
+        let (channel, root) = chat.split_once('/').unwrap_or((chat, ""));
+        let post: Value = self
+            .call(
+                reqwest::Method::POST,
+                "/posts",
+                Some(json!({"channel_id": channel, "root_id": root, "message": text})),
+            )
+            .await?;
+        let id = post["id"]
+            .as_str()
+            .context("Mattermost returned a post without an id")?;
+        Ok(Some(id.to_owned()))
+    }
+
+    async fn edit(&self, _chat: &str, id: &str, text: &str) -> Result<()> {
+        let _post: Value = self
+            .call(
+                reqwest::Method::PUT,
+                &format!("/posts/{id}/patch"),
+                Some(json!({"message": text})),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn delete(&self, _chat: &str, id: &str) -> Result<()> {
+        let _status: Value = self
+            .call(reqwest::Method::DELETE, &format!("/posts/{id}"), None)
+            .await?;
+        Ok(())
+    }
+
     async fn typing(&self, chat: &str) -> Result<()> {
         let (channel, root) = chat.split_once('/').unwrap_or((chat, ""));
         let me = self.me().await?;

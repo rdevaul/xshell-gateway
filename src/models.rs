@@ -198,6 +198,10 @@ impl Models {
             "available_models": self.config.models_for(user).iter()
                 .map(|name| describe(name)).collect::<Vec<_>>(),
             "how_to_switch": "Only the user can switch, by sending !model NAME.",
+            // The skills the configuration gives this user. The system
+            // prompt's "Skills" section lists those installed and usable now;
+            // read one with skill_read.
+            "skills": self.config.skills_for(user),
             "last_turn": activity,
         });
         match self.fullness(user, &current) {
@@ -469,6 +473,16 @@ context_tokens = 1000\nfallback = \"small\"\n\
         std::fs::write(temporary.path().join(CHOICES_FILE), "{").unwrap();
         let damaged = Models::load(config(temporary.path(), ""));
         assert_eq!(damaged.resolve("rich"), ("big".to_owned(), None));
+    }
+
+    #[test]
+    fn the_status_names_the_user_s_skills() {
+        let models = Models::in_memory(config(
+            std::path::Path::new("/s"),
+            "[[users]]\nname = \"lee\"\nskills = [\"yapcad\", \"voron\"]\n",
+        ));
+        assert_eq!(models.report("lee")["skills"], json!(["yapcad", "voron"]));
+        assert_eq!(models.report("rich")["skills"], json!([]));
     }
 
     #[test]
